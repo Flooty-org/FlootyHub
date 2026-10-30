@@ -86,7 +86,7 @@ function ollama_details(entry::ModelEntry)
 end
 
 function ollama_tags()
-    models = Any[]
+    models = Vector{NamedTuple{(:name,:model,:modified_at,:size,:digest,:details),Tuple{String,String,String,Int64,String,Any}}}()
     for entry in installed_models()
         model_available(entry) || continue
         digest = "sha256:" * entry.sha256
@@ -103,7 +103,7 @@ function ollama_tags()
 end
 
 function openai_model_list()
-    data = Any[]
+    data = Vector{NamedTuple{(:id,:object,:created,:owned_by),Tuple{String,String,Int,String}}}()
     for entry in installed_models()
         model_available(entry) || continue
         push!(data, (
@@ -445,7 +445,7 @@ function handle_request(http, host::ModelHost; verbose::Bool = false)
             return send_json(http, 200, ollama_tags())
         elseif method == "GET" && path == "/api/ps"
             info = loaded_model_info(host; blocking = false)
-            models = Any[]
+            models = Vector{NamedTuple{(:name,:model,:size,:digest,:expires_at,:loading,:loading_model),Tuple{String,String,Int64,String,String,Bool,String}}}()
             if info !== nothing
                 entry = model_entry(info.name)
                 digest = "sha256:" * (entry === nothing ? "" : entry.sha256)

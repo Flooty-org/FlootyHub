@@ -121,7 +121,7 @@ function cmd_rm(args)
 end
 
 function interactive_chat(engine; system_prompt = "", temperature = 0.8)
-    messages = Any[]
+    messages = Dict{String,Any}[]
     isempty(system_prompt) || push!(messages, Dict("role" => "system", "content" => system_prompt))
     println("Chatting with $(engine.name). Type /exit to quit, /clear to reset.")
     while true
@@ -177,7 +177,7 @@ function cmd_run(args)
             end
             prompt = read(stdin, String)
         end
-        messages = Any[]
+        messages = Dict{String,Any}[]
         isempty(system_prompt) || push!(messages, Dict("role" => "system", "content" => system_prompt))
         push!(messages, Dict("role" => "user", "content" => prompt))
         host = ModelHost()
