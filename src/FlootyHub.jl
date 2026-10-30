@@ -37,4 +37,9 @@ export ModelEntry, ModelRegistry, model_record,
        downloadedModels, registerWithFlooty!, hub_openai_url,
        loaded_model_names, hub_loading_status
 
+
+# Entry point for PackageCompiler apps (see PackageCompiler `create_app`).
+function julia_main()::Cint
+    return Cint(run_cli(ARGS))
+end
 end
