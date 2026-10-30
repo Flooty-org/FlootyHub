@@ -268,16 +268,27 @@ function host_engine!(host::ModelHost, name::AbstractString)
     end
 end
 
-function loaded_model_info(host::ModelHost)
-    lock(host.lock) do
-        host.engine === nothing && return nothing
-        e = host.engine
-        entry = model_entry(e.name)
-        return (
-            name = e.name,
-            n_ctx = e.n_ctx,
-            size = entry === nothing ? 0 : entry.size,
-            created_at = e.created_at,
-        )
+function loaded_model_info(host::ModelHost; blocking::Bool = true)
+    if !blocking
+        trylock(host.lock) || return nothing
+    else
+        lock(host.lock)
     end
+    info = try
+        if host.engine === nothing
+            nothing
+        else
+            e = host.engine
+            entry = model_entry(e.name)
+            (
+                name = e.name,
+                n_ctx = e.n_ctx,
+                size = entry === nothing ? 0 : entry.size,
+                created_at = e.created_at,
+            )
+        end
+    finally
+        unlock(host.lock)
+    end
+    return info
 end

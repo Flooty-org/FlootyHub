@@ -444,7 +444,7 @@ function handle_request(http, host::ModelHost; verbose::Bool = false)
         elseif method == "GET" && path == "/api/tags"
             return send_json(http, 200, ollama_tags())
         elseif method == "GET" && path == "/api/ps"
-            info = loaded_model_info(host)
+            info = loaded_model_info(host; blocking = false)
             models = Any[]
             if info !== nothing
                 entry = model_entry(info.name)
