@@ -1,0 +1,155 @@
+const HUB_NAMED_PORT = "flootyhub"
+const NAMED_PORT_START_TIMEOUT = 5.0
+
+named_port_host(name::AbstractString = HUB_NAMED_PORT) = "$(name).localhost"
+
+named_port_url(name::AbstractString = HUB_NAMED_PORT;
+               proxy_port::Integer = NamedPorts.DEFAULT_PROXY_PORT) =
+    "http://$(named_port_host(name)):$(Int(proxy_port))"
+
+function named_port_store()
+    state_dir = NamedPorts.resolve_state_dir(NamedPorts.DEFAULT_PROXY_PORT)
+    NamedPorts.ensure_state_dir(state_dir)
+    return NamedPorts.RouteStore(state_dir)
+end
+
+function named_port_route(name::AbstractString = HUB_NAMED_PORT)
+    try
+        store = named_port_store()
+        route = NamedPorts.get_route(store, String(name))
+        route === nothing || return route
+    catch err
+        @warn "Could not read NamedPorts route" name exception = (err, catch_backtrace())
+    end
+    return nothing
+end
+
+function ensure_namedports_proxy(; timeout::Real = NAMED_PORT_START_TIMEOUT)
+    NamedPorts.is_proxy_running() && return true
+    try
+        @async NamedPorts.start_proxy()
+        deadline = time() + timeout
+        while time() < deadline
+            NamedPorts.is_proxy_running() && return true
+            sleep(0.1)
+        end
+    catch err
+        @warn "Could not start NamedPorts proxy" exception = (err, catch_backtrace())
+    end
+    return NamedPorts.is_proxy_running()
+end
+
+function remap_named_port!(port::Integer;
+                           name::AbstractString = HUB_NAMED_PORT,
+                           pid::Integer = getpid())
+    try
+        store = named_port_store()
+        NamedPorts.add_route!(store, String(name), Int(port), Int(pid))
+        return named_port_url(name)
+    catch err
+        @warn "Could not remap NamedPorts route" name port exception = (err, catch_backtrace())
+        return nothing
+    end
+end
+
+function register_named_port!(port::Integer;
+                              name::AbstractString = HUB_NAMED_PORT,
+                              timeout::Real = NAMED_PORT_START_TIMEOUT)
+    ensure_namedports_proxy(; timeout = timeout) || return nothing
+    return remap_named_port!(port; name = name, pid = getpid())
+end
+
+function unregister_named_port!(port::Integer; name::AbstractString = HUB_NAMED_PORT)
+    route = named_port_route(name)
+    route === nothing && return nothing
+    route.pid == getpid() || return nothing
+    route.port == Int(port) || return nothing
+    try
+        NamedPorts.remove_route!(named_port_store(), String(name))
+    catch err
+        @warn "Could not remove NamedPorts route" name exception = (err, catch_backtrace())
+    end
+    return nothing
+end
+
+function resolve_named_port_url(url::AbstractString)
+    m = match(r"^(https?://)([^/:]+)(:\d+)?(.*)$", String(url))
+    m === nothing && return String(url)
+    host = m.captures[2]
+    endswith(host, ".localhost") || return String(url)
+    name = host[1:end - length(".localhost")]
+    route = named_port_route(name)
+    route === nothing && return String(url)
+    return string(m.captures[1], "127.0.0.1:", route.port, m.captures[4])
+end
+
+function choose_serve_port(hostname::AbstractString, port::Integer,
+                           named_port::Union{Nothing,AbstractString})
+    requested = Int(port)
+    named_port === nothing && return requested
+    ensure_namedports_proxy() || return requested
+    NamedPorts.is_port_available(requested) && return requested
+    alternatives = NamedPorts.find_free_port(NamedPorts.MIN_APP_PORT, NamedPorts.MAX_APP_PORT)
+    @warn "Port $(requested) is unavailable; using $(alternatives) instead" named_url = named_port_url(named_port)
+    return alternatives
+end
+
+function running_hub_pid(port::Integer)
+    try
+        resp = HTTP.get("http://127.0.0.1:$(Int(port))/health"; readtimeout = 2)
+        return as_int(json_get(JSON3.read(String(resp.body)), :pid, 0))
+    catch
+        return 0
+    end
+end
+
+function hub_pid_file()
+    ensure_hub!()
+    return joinpath(hub_home(), "flootyhub.pid")
+end
+
+function write_hub_pid!()
+    atomic_write(hub_pid_file(), string(getpid()))
+    return getpid()
+end
+
+function read_hub_pid()
+    path = hub_pid_file()
+    isfile(path) || return nothing
+    pid = tryparse(Int, strip(read(path, String)))
+    return pid
+end
+
+function clear_hub_pid!(pid::Integer = getpid())
+    path = hub_pid_file()
+    isfile(path) || return nothing
+    try
+        tryparse(Int, strip(read(path, String))) == Int(pid) && rm(path; force = true)
+    catch
+    end
+    return nothing
+end
+
+function stop_hub(; timeout::Real = 10.0)
+    pid = read_hub_pid()
+    pid === nothing && return false
+    pid == getpid() && return false
+    if !NamedPorts.is_process_alive(pid)
+        rm(hub_pid_file(); force = true)
+        return false
+    end
+    try
+        ccall(:kill, Cint, (Cint, Cint), pid, 15)
+    catch
+        return false
+    end
+    deadline = time() + timeout
+    while time() < deadline
+        NamedPorts.is_process_alive(pid) || begin
+            rm(hub_pid_file(); force = true)
+            return true
+        end
+        sleep(0.1)
+    end
+    return false
+end
