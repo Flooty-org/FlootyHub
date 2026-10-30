@@ -3,6 +3,7 @@ module FlootyHub
 using Dates
 using Downloads
 import FlootyLlamaCpp
+using FlootyStreams: set_llamacpp_base_url!
 using FlootyAbstract: AbstractPersistable, save!, load
 using FlootyPersistence: JSONBackend
 using HTTP

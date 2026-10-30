@@ -71,6 +71,14 @@ end
 
 function __init__()
     registerWithFlooty!()
+    try
+        r = named_port_route()
+        if r !== nothing
+            set_llamacpp_base_url!(openai_base_url("127.0.0.1", r.port))
+        end
+    catch err
+        @debug "FlootyHub __init__: could not publish base URL" exception = (err, catch_backtrace())
+    end
 end
 
 function loaded_model_names()

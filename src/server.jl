@@ -498,6 +498,11 @@ function serve_hub(host::ModelHost; hostname::AbstractString = default_host(),
                    named_port::Union{Nothing,AbstractString} = HUB_NAMED_PORT,
                    named_port_timeout::Real = NAMED_PORT_START_TIMEOUT)
     actual_port = choose_serve_port(hostname, port, named_port)
+    try
+        set_llamacpp_base_url!(openai_base_url(hostname == "0.0.0.0" ? "127.0.0.1" : String(hostname), actual_port))
+    catch err
+        @warn "Could not publish FlootyHub URL to FlootyStreams" exception = (err, catch_backtrace())
+    end
     route_url = named_port === nothing ? nothing :
         register_named_port!(actual_port; name = named_port, timeout = named_port_timeout)
     handler = http -> handle_request(http, host; verbose = verbose)
