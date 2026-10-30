@@ -20,8 +20,8 @@ mutable struct Engine
     created_at::Float64
 end
 
-function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 0,
-                n_threads::Int = Sys.CPU_THREADS)
+function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
+                n_threads::Int = 4)
     path = model_path(entry)
     path === nothing && error("Model '$(entry.name)' is not installed. Run 'flootyhub pull $(entry.name)'.")
     ensure_backend!()
@@ -212,7 +212,7 @@ mutable struct ModelHost
     loading_name::Ref{String}
 end
 
-ModelHost(; n_ctx::Int = 0, n_gpu_layers::Int = 0, n_threads::Int = Sys.CPU_THREADS) =
+ModelHost(; n_ctx::Int = 0, n_gpu_layers::Int = 99, n_threads::Int = 4) =
     ModelHost(ReentrantLock(), nothing, n_ctx, n_gpu_layers, n_threads,
               Ref(false), Ref(""))
 
