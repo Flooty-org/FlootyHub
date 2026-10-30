@@ -77,35 +77,57 @@ function json_body(body::AbstractString)
     return JSON3.read(body)
 end
 
-function json_get(obj, key, default = nothing)
+function json_get(obj::JSON3.Object, key, default = nothing)
     return json_get(obj, Symbol(key), default)
 end
 
-function json_get(obj, key::Symbol, default = nothing)
-    try
-        haskey(obj, key) && return obj[key]
-    catch
-    end
+function json_get(obj::JSON3.Object, key::Symbol, default = nothing)
+    haskey(obj, key) && return obj[key]
     skey = String(key)
-    try
-        haskey(obj, skey) && return obj[skey]
-    catch
-    end
+    haskey(obj, skey) && return obj[skey]
     return default
 end
 
-function as_string(x, default = "")
-    x === nothing && return default
+json_get(obj, key, default = nothing) = json_get(obj, Symbol(key), default)
+json_get(obj, key::Symbol, default = nothing) = try
+    haskey(obj, key) ? obj[key] : (haskey(obj, String(key)) ? obj[String(key)] : default)
+catch
+    default
+end
+
+function as_string(::Nothing, default::AbstractString = "")
+    return String(default)
+end
+function as_string(x::AbstractString, default::AbstractString = "")
+    return String(x)
+end
+function as_string(x::Symbol, default::AbstractString = "")
+    return String(x)
+end
+function as_string(x, default::AbstractString = "")
     return String(x)
 end
 
+function as_int(::Nothing, default::Int = 0)
+    return default
+end
+function as_int(x::Integer, default::Int = 0)
+    return Int(x)
+end
+function as_int(x::AbstractFloat, default::Int = 0)
+    return round(Int, x)
+end
 function as_int(x, default::Int = 0)
-    x === nothing && return default
     return Int(x)
 end
 
+function as_bool(::Nothing, default::Bool = false)
+    return default
+end
+function as_bool(x::Bool, default::Bool = false)
+    return x
+end
 function as_bool(x, default::Bool = false)
-    x === nothing && return default
     return Bool(x)
 end
 

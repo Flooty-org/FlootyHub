@@ -78,9 +78,24 @@ function build_sampler(engine::Engine; temperature::Float64 = 0.8,
     return FlootyLlamaCpp.sampler_chain(parts)
 end
 
-function chat_prompt(engine::Engine, messages)
-    chat = FlootyLlamaCpp.ChatMessage[]
-    for m in messages
+
+
+"""
+    _chat_pairs(messages) :: Vector{Tuple{String,String}}
+
+Julia-style type dispatch boundary: if `messages` is already a homogeneous
+vector of (role, text) tuples, return it untouched (no boxing, no json_get
+calls). Otherwise materialise a typed vector by extracting the fields once,
+so the hot generation path never deals with `Any`-typed JSON values.
+"""
+function _chat_pairs(messages::AbstractVector{<:Tuple{<:AbstractString,<:AbstractString}})
+    return messages
+end
+function _chat_pairs(messages::AbstractVector)
+    n = length(messages)
+    out = Vector{Tuple{String,String}}(undef, n)
+    @inbounds for i in 1:n
+        m = messages[i]
         role = as_string(json_get(m, :role, "user"))
         role == "developer" && (role = "system")
         content = json_get(m, :content, "")
@@ -96,7 +111,19 @@ function chat_prompt(engine::Engine, messages)
             end
             String(take!(io))
         end
-        push!(chat, FlootyLlamaCpp.ChatMessage(role, text))
+        out[i] = (role, text)
+    end
+    return out
+end
+
+function chat_prompt(engine::Engine, messages)
+    chat_prompt(engine, _chat_pairs(messages))
+end
+
+function chat_prompt(engine::Engine, messages::AbstractVector{<:Tuple{<:AbstractString,<:AbstractString}})
+    chat = FlootyLlamaCpp.ChatMessage[]
+    for (role, text) in messages
+        push!(chat, FlootyLlamaCpp.ChatMessage(String(role), String(text)))
     end
 
     try
