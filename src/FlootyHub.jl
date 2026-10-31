@@ -42,4 +42,9 @@ export ModelEntry, ModelRegistry, model_record,
 function julia_main()::Cint
     return Cint(run_cli(ARGS))
 end
+
+# Entry point for JuliaC apps (`juliac --output-exe`); JuliaC expects `@main`.
+function (@main)(args::Vector{String})::Cint
+    return Cint(run_cli(args))
+end
 end

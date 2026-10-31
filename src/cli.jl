@@ -202,6 +202,11 @@ function cmd_serve(args)
     named = take_opt!(args, "--named-port")
     no_named = take_flag!(args, "--no-named-port")
     verbose = take_flag!(args, "--verbose", "-v")
+    # Named-ports is a localhost-only convenience; auto-disable it when serving
+    # on a non-loopback host (e.g. a remote Linux box) so a stray local proxy
+    # is never relied on.
+    remote = host != "127.0.0.1" && host != "localhost" && host != "::1"
+    no_named = no_named || remote
     named_port = if no_named || (named !== nothing && lower(named) in ("none", "off", "false"))
         nothing
     else
