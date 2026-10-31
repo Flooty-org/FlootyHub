@@ -507,6 +507,7 @@ function serve_hub(host::ModelHost; hostname::AbstractString = default_host(),
         register_named_port!(actual_port; name = named_port, timeout = named_port_timeout)
     handler = http -> handle_request(http, host; verbose = verbose)
     write_hub_pid!()
+    write_hub_port!(actual_port)
     try
         println("FlootyHub listening on http://$(hostname):$(actual_port)")
         route_url === nothing || println("  Named URL:       $(route_url)")
@@ -517,6 +518,7 @@ function serve_hub(host::ModelHost; hostname::AbstractString = default_host(),
     finally
         named_port === nothing || unregister_named_port!(actual_port; name = named_port)
         clear_hub_pid!()
+        clear_hub_port!()
     end
     return nothing
 end

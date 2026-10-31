@@ -7,18 +7,25 @@ function hub_base_url()
     if route !== nothing
         return openai_base_url("127.0.0.1", route.port)
     end
-    # No named-port route: only fall back to the default port if something
-    # that looks like FlootyHub is actually answering there (otherwise
-    # callers would silently hit a different service, e.g. Ollama).
-    base = openai_base_url()
-    root = replace(base, r"/v1/?$" => "")
-    try
-        resp = HTTP.get(root * "/health"; readtimeout = 2)
-        occursin("\"status\"", String(resp.body)) || return ""
-        return base
-    catch
-        return ""
+    # No named-port route: prefer a persisted serve port, then check the
+    # default port only if it is actually FlootyHub (not e.g. Ollama).
+    ports = Int[]
+    hp = read_hub_port()
+    hp !== nothing && push!(ports, hp)
+    push!(ports, default_port())
+    unique!(ports)
+    for port in ports
+        base = openai_base_url("127.0.0.1", port)
+        root = replace(base, r"/v1/?$" => "")
+        try
+            resp = HTTP.get(root * "/health"; readtimeout = 2)
+            occursin("\"status\"", String(resp.body)) || continue
+            return base
+        catch
+            continue
+        end
     end
+    return ""
 end
 
 function hub_openai_url()

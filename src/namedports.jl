@@ -113,6 +113,33 @@ function write_hub_pid!()
     return getpid()
 end
 
+function hub_port_file()
+    ensure_hub!()
+    return joinpath(hub_home(), "flootyhub.port")
+end
+
+function write_hub_port!(port::Integer)
+    atomic_write(hub_port_file(), string(port))
+    return port
+end
+
+function read_hub_port()
+    path = hub_port_file()
+    isfile(path) || return nothing
+    p = tryparse(Int, strip(read(path, String)))
+    return p
+end
+
+function clear_hub_port!()
+    path = hub_port_file()
+    isfile(path) || return nothing
+    try
+        rm(path; force = true)
+    catch
+    end
+    return nothing
+end
+
 function read_hub_pid()
     path = hub_pid_file()
     isfile(path) || return nothing
@@ -125,6 +152,7 @@ function clear_hub_pid!(pid::Integer = getpid())
     isfile(path) || return nothing
     try
         tryparse(Int, strip(read(path, String))) == Int(pid) && rm(path; force = true)
+        clear_hub_port!()
     catch
     end
     return nothing
