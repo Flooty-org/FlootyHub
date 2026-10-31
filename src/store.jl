@@ -146,6 +146,24 @@ function download_hf_file(repo::AbstractString, file::HFFile; progress = nothing
     end
 end
 
+function install_model_file!(source::AbstractString, name::AbstractString;
+                                artifact_file::AbstractString = "model.gguf",
+                                progress = nothing)
+    paths = ensure_hub!()
+    target_dir = model_storage_dir(name)
+    mkpath(target_dir)
+    target = joinpath(target_dir, artifact_file)
+    progress !== nothing && progress("Installing model ...")
+    try
+        Base.Filesystem.hardlink(source, target)
+    catch
+        progress !== nothing && progress("Copying model ($(human_bytes(filesize(source)))) ...")
+        cp(source, target; force = true)
+    end
+    progress !== nothing && progress("Installed $(basename(target_dir))")
+    return target
+end
+
 function install_artifact_file!(source::AbstractString, name::AbstractString;
                                 progress = nothing)
     paths = ensure_hub!()
@@ -237,7 +255,7 @@ function pull_model(spec::AbstractString; quant::AbstractString = "",
 
     downloaded = download_hf_file(repo, hf_file; progress = progress)
     try
-        tree = install_artifact_file!(downloaded, model_name; progress = progress)
+        install_model_file!(downloaded, model_name; progress = progress)
         entry = ModelEntry(;
             name = String(model_name),
             repo = String(repo),
@@ -245,7 +263,7 @@ function pull_model(spec::AbstractString; quant::AbstractString = "",
             quant = quant_name,
             size = Int64(filesize(downloaded)),
             sha256 = isempty(hf_file.sha256) ? sha256_file(downloaded) : hf_file.sha256,
-            tree = tree,
+            tree = "",
             artifact_file = "model.gguf",
             family = family_from_filename(hf_file.filename),
             parameters = params_from_filename(hf_file.filename),
@@ -269,7 +287,7 @@ function import_model!(path::AbstractString; name::AbstractString = "",
     model_name = isempty(name) ?
                  default_model_name(splitext(filename)[1], quant_name) :
                  String(name)
-    tree = install_artifact_file!(String(path), model_name; progress = progress)
+    install_model_file!(String(path), model_name; progress = progress)
     entry = ModelEntry(;
         name = model_name,
         repo = "",
@@ -277,7 +295,7 @@ function import_model!(path::AbstractString; name::AbstractString = "",
         quant = quant_name,
         size = Int64(filesize(path)),
         sha256 = sha256_file(path),
-        tree = tree,
+        tree = "",
         artifact_file = "model.gguf",
         family = family_from_filename(filename),
         parameters = params_from_filename(filename),
