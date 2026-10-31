@@ -164,7 +164,8 @@ function cmd_run(args)
     isempty(args) && (println(stderr, "usage: flootyhub run <name> [prompt...] [--quant Q]"); return 1)
     name = args[1]
     prompt = join(args[2:end], " ")
-    entry = model_entry(name)
+    entry = isfile(name) ? import_model!(name; progress = print_progress) :
+            model_entry(name)
     if entry === nothing
         println(stderr, "model '$(name)' not found; pulling...")
         entry = pull_model(name; quant = quant, progress = print_progress)
@@ -213,6 +214,10 @@ function cmd_serve(args)
         something(named, HUB_NAMED_PORT)
     end
     mh = ModelHost(; n_ctx = ctx, n_gpu_layers = gpu, n_threads = threads)
+    if !isempty(model) && isfile(model)
+        imported = import_model!(model; progress = print_progress)
+        model = imported.name
+    end
     if !isempty(model)
         try
             lock(mh.lock) do

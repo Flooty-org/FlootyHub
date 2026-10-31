@@ -104,17 +104,44 @@ end
 function download_hf_file(repo::AbstractString, file::HFFile; progress = nothing)
     paths = ensure_hub!()
     dest = joinpath(paths.tmp, "download-$(slugify(basename(file.filename)))-$(time_ns())")
-    progress !== nothing && progress("Downloading $(file.filename) ($(human_bytes(file.size)))")
+    name = basename(file.filename)
+    progress !== nothing && progress("Downloading $(name) ($(human_bytes(file.size)))")
     tmp = dest * ".part"
+    total_expected = file.size
+    last_pct = Ref(-1)
+    last_time = Ref(0.0)
+    spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    function dl_progress(total::Integer, now::Integer)
+        expected = total > 0 ? total : total_expected
+        frac = expected > 0 ? clamp(Float64(now) / Float64(expected), 0.0, 1.0) : 0.0
+        pct = round(Int, frac * 100)
+        nowtime = time()
+        if nowtime - last_time[] >= 0.1 || now >= expected || pct != last_pct[]
+            last_time[] = nowtime
+            last_pct[] = pct
+            width = 32
+            filled = clamp(round(Int, frac * width), 0, width)
+            bar = repeat("#", filled) * repeat(" ", width - filled)
+            chars = collect(spinner); frame = chars[1 + mod(round(Int, time() * 10), length(chars))]
+            printed = " " * frame * " downloading " * name * " [" * bar * "] " *
+                      string(round(frac * 100; digits = 1)) * "%  " *
+                      human_bytes(now) * "/" * human_bytes(expected)
+            print(stderr, "\r", rpad(printed, 100))
+            flush(stderr)
+        end
+    end
     try
-        Downloads.download(hf_download_url(repo, file.filename), tmp; headers = hf_headers())
+        Downloads.download(hf_download_url(repo, file.filename), tmp;
+                           headers = hf_headers(), progress = dl_progress)
         actual = sha256_file(tmp)
         if !isempty(file.sha256) && actual != file.sha256
             error("SHA-256 mismatch for $(file.filename): expected $(file.sha256), got $(actual)")
         end
+        println(stderr)
         mv(tmp, dest; force = true)
         return dest
     finally
+        println(stderr)
         isfile(tmp) && rm(tmp; force = true)
     end
 end
