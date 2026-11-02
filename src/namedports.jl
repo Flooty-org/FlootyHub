@@ -94,10 +94,12 @@ function choose_serve_port(hostname::AbstractString, port::Integer,
     return alternatives
 end
 
-function running_hub_pid(port::Integer)
+function running_hub_pid(port::Integer; timeout::Real = 5)
     try
-        resp = HTTP.get("http://127.0.0.1:$(Int(port))/health"; readtimeout = 2)
-        return as_int(json_get(JSON3.read(String(resp.body)), :pid, 0))
+        resp = HTTP.get("http://127.0.0.1:$(Int(port))/health"; readtimeout = timeout)
+        obj = JSON3.read(String(resp.body))
+        as_string(json_get(obj, :status, "")) == "ok" || return 0
+        return as_int(json_get(obj, :pid, 0))
     catch
         return 0
     end
@@ -158,14 +160,10 @@ function clear_hub_pid!(pid::Integer = getpid())
     return nothing
 end
 
-function stop_hub(; timeout::Real = 10.0)
-    pid = read_hub_pid()
-    pid === nothing && return false
+function _stop_hub_pid(pid::Integer; timeout::Real)
+    pid = Int(pid)
     pid == getpid() && return false
-    if !NamedPorts.is_process_alive(pid)
-        rm(hub_pid_file(); force = true)
-        return false
-    end
+    NamedPorts.is_process_alive(pid) || return false
     try
         ccall(:kill, Cint, (Cint, Cint), pid, 15)
     catch
@@ -173,11 +171,55 @@ function stop_hub(; timeout::Real = 10.0)
     end
     deadline = time() + timeout
     while time() < deadline
-        NamedPorts.is_process_alive(pid) || begin
-            rm(hub_pid_file(); force = true)
-            return true
-        end
+        NamedPorts.is_process_alive(pid) || return true
         sleep(0.1)
     end
     return false
+end
+
+"""
+    stop_hub(; port = nothing, timeout = 10)
+
+Stop every live FlootyHub discovered through health checks (or only `port`).
+Discovery is intentionally independent of the pid/port files: those files are
+written by the last server and may point at a dead or different instance.
+"""
+function stop_hub(; port::Union{Nothing,Integer} = nothing, timeout::Real = 10.0)
+    instances = try
+        if port === nothing
+            hub_instances()
+        else
+            inst = hub_instance(Int(port))
+            inst === nothing ? NamedTuple{(:port, :pid, :url),Tuple{Int,Int,String}}[] :
+                               [inst]
+        end
+    catch
+        NamedTuple{(:port, :pid, :url),Tuple{Int,Int,String}}[]
+    end
+
+    stopped = false
+    for inst in instances
+        _stop_hub_pid(inst.pid; timeout = timeout) || continue
+        stopped = true
+        route = named_port_route()
+        if route !== nothing && Int(route.port) == inst.port &&
+           Int(route.pid) == inst.pid
+            try
+                NamedPorts.remove_route!(named_port_store(), HUB_NAMED_PORT)
+            catch
+            end
+        end
+        read_hub_port() == inst.port && clear_hub_port!()
+        read_hub_pid() == inst.pid && rm(hub_pid_file(); force = true)
+    end
+    stopped && return true
+
+    # Fallback for a wedged server that still has a pid file but does not answer
+    # /health. Preserve the old behavior rather than leaving an orphan.
+    pid = read_hub_pid()
+    if pid !== nothing && port === nothing
+        stopped = _stop_hub_pid(pid; timeout = timeout)
+        stopped && rm(hub_pid_file(); force = true)
+    end
+    return stopped
 end

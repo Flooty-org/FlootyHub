@@ -47,6 +47,7 @@ using Test
                     parameters = "0.5B",
                     created_at = "now",
                     source = "test",
+                    roles = ["decision", "speech"],
                 )
                 register_model!(entry)
                 loaded = model_entry("qwen-test:q4")
@@ -55,7 +56,10 @@ using Test
                 @test loaded.repo == entry.repo
                 @test loaded.quant == entry.quant
                 @test loaded.size == entry.size
+                @test loaded.roles == ["decision", "speech"]
+                @test FlootyHub.model_roles(loaded) == ["decision", "speech"]
                 @test length(installed_models()) == 1
+                @test isempty(FlootyHub.available_models())
                 @test FlootyHub.downloadedModels() == Dict{String,String}()
                 record = model_record(loaded; installed = false)
                 @test record.name == "qwen-test:q4"

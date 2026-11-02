@@ -142,8 +142,10 @@ function strip_provider_prefix(name::AbstractString)
     return startswith(s, "llamacpp:") ? s[length("llamacpp:") + 1:end] : s
 end
 
+const DEFAULT_HUB_PORT = 4434
+
 function default_port()
-    return parse(Int, get(ENV, "FLOOTYHUB_PORT", "11434"))
+    return parse(Int, get(ENV, "FLOOTYHUB_PORT", string(DEFAULT_HUB_PORT)))
 end
 
 function default_host()

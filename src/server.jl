@@ -31,6 +31,8 @@ end
 send_json(http, status::Int, obj; headers = Pair{String,String}[]) =
     send_bytes(http, status, JSON3.write(obj); headers = headers)
 
+error_status(err) = err isa ArgumentError ? 400 : 500
+
 function send_error(http, status::Int, message::AbstractString; openai::Bool = false)
     if openai
         return send_json(http, status,
@@ -187,7 +189,7 @@ function handle_ollama_chat(http, host::ModelHost, obj)
         result = try
             run_chat(host, model, collect(messages); opts = opts)
         catch err
-            return send_error(http, 500, sprint(showerror, err))
+            return send_error(http, error_status(err), sprint(showerror, err))
         end
         return send_json(http, 200, (
             model = model,
@@ -253,7 +255,7 @@ function handle_ollama_generate(http, host::ModelHost, obj)
                 generate_text(engine, prompt; generation_kwargs(opts)...)
             end
         catch err
-            return send_error(http, 500, sprint(showerror, err))
+            return send_error(http, error_status(err), sprint(showerror, err))
         end
         return send_json(http, 200, (
             model = model,
@@ -316,7 +318,7 @@ function handle_openai_chat(http, host::ModelHost, obj)
         result = try
             run_chat(host, model, collect(messages); opts = opts)
         catch err
-            return send_error(http, 500, sprint(showerror, err); openai = true)
+            return send_error(http, error_status(err), sprint(showerror, err); openai = true)
         end
         return send_json(http, 200, (
             id = id,
@@ -374,7 +376,7 @@ function handle_openai_completions(http, host::ModelHost, obj)
                 generate_text(engine, prompt; generation_kwargs(opts)...)
             end
         catch err
-            return send_error(http, 500, sprint(showerror, err); openai = true)
+            return send_error(http, error_status(err), sprint(showerror, err); openai = true)
         end
         return send_json(http, 200, (
             id = id, object = "text_completion", created = created, model = model,
@@ -450,7 +452,9 @@ function handle_request(http, host::ModelHost; verbose::Bool = false)
                 entry = model_entry(info.name)
                 digest = "sha256:" * (entry === nothing ? "" : entry.sha256)
                 push!(models, (name = info.name, model = info.name, size = info.size,
-                               digest = digest, expires_at = now_rfc3339()))
+                               digest = digest, expires_at = now_rfc3339(),
+                               loading = host.loading[],
+                               loading_model = host.loading_name[]))
             end
             return send_json(http, 200, (models = models,
                                          loading = host.loading[],
@@ -460,13 +464,17 @@ function handle_request(http, host::ModelHost; verbose::Bool = false)
             name = as_string(json_get(obj, :model, json_get(obj, :name, "")))
             entry = model_entry(name)
             entry === nothing && return send_error(http, 404, "model '$(name)' not found")
+            loaded = loaded_model_info(host; blocking = false)
+            effective_ctx = loaded !== nothing && loaded.name == name ? loaded.n_ctx :
+                            (host.n_ctx > 0 ? host.n_ctx : 4096)
             return send_json(http, 200, (
                 modelfile = "FROM $(entry.file)",
                 parameters = "",
                 template = "",
                 details = ollama_details(entry),
                 model_info = (general = (architecture = entry.family,
-                                         parameter_count = entry.parameters),),
+                                         parameter_count = entry.parameters),
+                              context_length = effective_ctx),
             ))
         elseif method == "POST" && path == "/api/chat"
             return handle_ollama_chat(http, host, json_body(body))
@@ -486,7 +494,7 @@ function handle_request(http, host::ModelHost; verbose::Bool = false)
     catch err
         verbose && @error "request failed" exception = (err, catch_backtrace())
         try
-            send_error(http, 500, sprint(showerror, err))
+            send_error(http, error_status(err), sprint(showerror, err))
         catch
         end
         return nothing

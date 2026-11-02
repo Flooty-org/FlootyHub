@@ -315,6 +315,65 @@ function remove_model!(name::AbstractString)
     return ok
 end
 
+"""
+    migrate_model_storage!(; pull_missing = false, progress = nothing)
+
+Move artifact-backed entries into the file store. With `pull_missing`, also
+re-download entries whose artifact file is gone, preserving their roles.
+Returns `(migrated, repaired, missing, failed)` counts.
+"""
+function migrate_model_storage!(; pull_missing::Bool = false, progress = nothing)
+    migrated = repaired = missing = failed = 0
+    for entry in installed_models()
+        path = try
+            model_path(entry)
+        catch
+            nothing
+        end
+        if path !== nothing && !isempty(entry.tree)
+            target_dir = model_storage_dir(entry.name)
+            mkpath(target_dir)
+            target = joinpath(target_dir, "model.gguf")
+            try
+                abspath(path) == abspath(target) || cp(path, target; force = true)
+                entry.tree = ""
+                entry.artifact_file = "model.gguf"
+                register_model!(entry)
+                migrated += 1
+                progress !== nothing && progress("migrated $(entry.name)")
+            catch err
+                failed += 1
+                progress !== nothing &&
+                    progress("could not migrate $(entry.name): $(sprint(showerror, err))")
+            end
+        elseif path === nothing
+            if pull_missing && !isempty(entry.repo)
+                try
+                    old_roles = copy(entry.roles)
+                    old_source = entry.source
+                    new_entry = pull_model(entry.repo; quant = entry.quant,
+                                           name = entry.name, force = true,
+                                           progress = progress)
+                    new_entry.roles = old_roles
+                    isempty(old_source) || (new_entry.source = old_source)
+                    register_model!(new_entry)
+                    repaired += 1
+                catch err
+                    failed += 1
+                    progress !== nothing &&
+                        progress("could not re-download $(entry.name): $(sprint(showerror, err))")
+                end
+            else
+                missing += 1
+                progress !== nothing &&
+                    progress("missing $(entry.name) (artifact gone; pass --pull to re-download)")
+            end
+        end
+    end
+    return (migrated = migrated, repaired = repaired, missing = missing,
+            failed = failed)
+end
+
 function clean_tmp!()
     paths = ensure_hub!()
     removed = 0

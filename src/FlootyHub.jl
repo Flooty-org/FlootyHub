@@ -27,7 +27,7 @@ include("integration.jl")
 
 export ModelEntry, ModelRegistry, model_record,
        register_model!, unregister_model!, pull_model, import_model!, remove_model!,
-       installed_models, model_entry,
+       installed_models, available_models, model_entry, migrate_model_storage!,
        model_path, model_available, load_aliases, split_model_spec, hf_files,
        select_hf_file, default_host, default_port, openai_base_url,
        Engine, ModelHost, host_engine!, close_engine!, chat_prompt, generate_text,
@@ -35,6 +35,7 @@ export ModelEntry, ModelRegistry, model_record,
        HUB_NAMED_PORT, named_port_url, register_named_port!, remap_named_port!,
        resolve_named_port_url, stop_hub, hub_api_url,
        downloadedModels, registerWithFlooty!, hub_openai_url,
+       ensure_flootyhub_server!,
        loaded_model_names, hub_loading_status
 
 

@@ -13,6 +13,10 @@ Base.@kwdef mutable struct ModelEntry
     parameters::String = ""
     created_at::String = ""
     source::String = ""
+    # Model roles are user data, not inferred from vendor names. `decision`
+    # and `speech` are listed separately by `flootyhub list`; an untagged
+    # model behaves as `chat`.
+    roles::Vector{String} = String[]
 end
 
 StructTypes.StructType(::Type{ModelEntry}) = StructTypes.Mutable()
@@ -128,6 +132,11 @@ function installed_models()
     return lock(REGISTRY_LOCK) do
         sort!(copy(load_registry().models); by = m -> m.name)
     end
+end
+
+"Registry entries whose GGUF file is actually present (file storage or artifact)."
+function available_models()
+    return [entry for entry in installed_models() if model_available(entry)]
 end
 
 function alias_file()

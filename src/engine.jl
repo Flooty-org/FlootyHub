@@ -160,6 +160,11 @@ function generate_text(engine::Engine, prompt::AbstractString;
                        on_token = nothing)
     prompt_tokens = length(FlootyLlamaCpp.tokenize(engine.model, String(prompt);
                                                    add_special=false, parse_special=true))
+    available = engine.n_ctx - prompt_tokens - 4
+    available > 0 || throw(ArgumentError(
+        "prompt uses $(prompt_tokens) tokens but the model context is $(engine.n_ctx); " *
+        "increase the server context or shorten the prompt"))
+    n_predict = max(1, min(max_tokens, available))
     sampler = build_sampler(engine; temperature, top_k, top_p, min_p,
                             repeat_penalty, frequency_penalty, presence_penalty, seed)
     stops = filter(!isempty, stop)
@@ -209,15 +214,17 @@ function generate_text(engine::Engine, prompt::AbstractString;
         lock(engine.lock) do
             FlootyLlamaCpp.memory_clear!(engine.ctx)
             FlootyLlamaCpp.generate(engine.ctx, String(prompt);
-                                    n_predict = max_tokens,
+                                    n_predict = n_predict,
                                     sampler = sampler,
-                                    callback = feed)
+                                    callback = feed,
+                                    add_special = false,
+                                    parse_special = true)
         end
     finally
         FlootyLlamaCpp.safe_free_sampler(sampler)
     end
     isempty(pending) || emit(pending)
-    finish = stop_hit[] ? "stop" : (eval_count[] >= max_tokens ? "length" : "stop")
+    finish = stop_hit[] ? "stop" : (eval_count[] >= n_predict ? "length" : "stop")
     elapsed = time_ns() - started
     text = String(take!(output))
     return (
