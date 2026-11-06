@@ -1,4 +1,5 @@
 using FlootyHub
+using HTTP
 using Test
 
 @testset "FlootyHub" begin
@@ -68,6 +69,25 @@ using Test
                 @test model_entry("qwen-test:q4") === nothing
             end
         end
+    end
+
+    @testset "Bearer authorization" begin
+        request = HTTP.Messages.Request("GET", "/api/tags",
+                                        ["Authorization" => "Bearer secret"])
+        @test FlootyHub.request_authorized(request, "")
+        @test FlootyHub.request_authorized(request, "secret")
+        @test !FlootyHub.request_authorized(request, "wrong")
+        @test !FlootyHub.request_authorized(
+            HTTP.Messages.Request("GET", "/api/tags"), "secret")
+    end
+
+    @testset "Idle unload" begin
+        host = ModelHost()
+        @test host.last_used[] == 0.0
+        FlootyHub.touch!(host)
+        @test host.last_used[] > 0.0
+        @test !FlootyHub.unload_idle!(host, 0)
+        @test !FlootyHub.unload_idle!(host, 60)
     end
 
     @testset "Flooty URL override" begin

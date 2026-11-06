@@ -10,6 +10,7 @@ Usage:
   flootyhub rm <name>
   flootyhub run <name> [--ctx N] [--gpu N] [--system TEXT] [--temp T] [prompt...]
   flootyhub serve [--host HOST] [--port PORT] [--model NAME] [--ctx N] [--gpu N] [--threads N]
+                  [--idle-unload SECONDS] [--api-key KEY] [--parent-pid PID]
                   [--named-port NAME] [--no-named-port] [--verbose]
   flootyhub ps [--port PORT] [--json]
   flootyhub stop [--port PORT]
@@ -272,6 +273,11 @@ function cmd_serve(args)
     ctx = cli_int(something(take_opt!(args, "--ctx"), "0"), "--ctx")
     gpu = cli_int(something(take_opt!(args, "--gpu"), "99"), "--gpu")
     threads = cli_int(something(take_opt!(args, "--threads"), "4"), "--threads")
+    idle_timeout = cli_float(something(take_opt!(args, "--idle-unload"), "0"), "--idle-unload")
+    idle_timeout < 0 && (println(stderr, "invalid --idle-unload: $(idle_timeout)"); return 1)
+    api_key = strip(something(take_opt!(args, "--api-key"), ""))
+    parent_pid = cli_int(something(take_opt!(args, "--parent-pid"), "0"), "--parent-pid")
+    parent_pid < 0 && (println(stderr, "invalid --parent-pid: $(parent_pid)"); return 1)
     named = take_opt!(args, "--named-port")
     no_named = take_flag!(args, "--no-named-port")
     verbose = take_flag!(args, "--verbose", "-v")
@@ -319,7 +325,9 @@ function cmd_serve(args)
             return 1
         end
     end
-    serve_hub(mh; hostname = host, port = port, verbose = verbose, named_port = named_port)
+    serve_hub(mh; hostname = host, port = port, verbose = verbose,
+              named_port = named_port, idle_timeout = idle_timeout,
+              api_key = api_key, parent_pid = parent_pid)
     return 0
 end
 

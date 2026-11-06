@@ -244,17 +244,23 @@ mutable struct ModelHost
     n_threads::Int
     loading::Ref{Bool}
     loading_name::Ref{String}
+    last_used::Ref{Float64}
 end
 
 ModelHost(; n_ctx::Int = 0, n_gpu_layers::Int = 99, n_threads::Int = 4) =
     ModelHost(ReentrantLock(), nothing, n_ctx, n_gpu_layers, n_threads,
-              Ref(false), Ref(""))
+              Ref(false), Ref(""), Ref(0.0))
+
+touch!(host::ModelHost) = (host.last_used[] = time(); nothing)
 
 function host_engine!(host::ModelHost, name::AbstractString)
     name = strip_provider_prefix(String(name))
     # Fast path: already loaded.
     lock(host.lock) do
-        host.engine !== nothing && host.engine.name == name && return host.engine
+        if host.engine !== nothing && host.engine.name == name
+            touch!(host)
+            return host.engine
+        end
     end
     entry = model_entry(name)
     entry === nothing && error("model '$(name)' not found")
@@ -262,16 +268,34 @@ function host_engine!(host::ModelHost, name::AbstractString)
     host.loading_name[] = name
     try
         lock(host.lock) do
-            host.engine !== nothing && host.engine.name == name && return host.engine
+            if host.engine !== nothing && host.engine.name == name
+                touch!(host)
+                return host.engine
+            end
             host.engine === nothing || close_engine!(host.engine)
             host.engine = Engine(entry; n_ctx = host.n_ctx,
                                  n_gpu_layers = host.n_gpu_layers,
                                  n_threads = host.n_threads)
+            touch!(host)
             return host.engine
         end
     finally
         host.loading[] = false
         host.loading_name[] = ""
+    end
+end
+
+function unload_idle!(host::ModelHost, timeout::Real)
+    timeout > 0 || return false
+    return lock(host.lock) do
+        host.engine === nothing && return false
+        time() - host.last_used[] < timeout && return false
+        name = host.engine.name
+        close_engine!(host.engine)
+        host.engine = nothing
+        host.last_used[] = 0.0
+        @info "unloaded idle model" model = name timeout = timeout
+        return true
     end
 end
 

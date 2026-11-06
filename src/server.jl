@@ -33,14 +33,15 @@ send_json(http, status::Int, obj; headers = Pair{String,String}[]) =
 
 error_status(err) = err isa ArgumentError ? 400 : 500
 
-function send_error(http, status::Int, message::AbstractString; openai::Bool = false)
+function send_error(http, status::Int, message::AbstractString; openai::Bool = false,
+                    headers = Pair{String,String}[])
     if openai
         return send_json(http, status,
                          (error = (message = String(message),
                                    type = status == 404 ? "not_found_error" : "invalid_request_error",
-                                   code = status),))
+                                   code = status),); headers = headers)
     end
-    return send_json(http, status, (error = String(message),))
+    return send_json(http, status, (error = String(message),); headers = headers)
 end
 
 function start_stream(http, content_type::AbstractString)
@@ -170,7 +171,9 @@ function run_chat(host::ModelHost, model::AbstractString, messages;
     lock(host.lock) do
         engine = host_engine!(host, model)
         prompt = chat_prompt(engine, messages)
-        return generate_text(engine, prompt; generation_kwargs(opts)..., on_token = on_token)
+        result = generate_text(engine, prompt; generation_kwargs(opts)..., on_token = on_token)
+        touch!(host)
+        return result
     end
 end
 
@@ -252,7 +255,9 @@ function handle_ollama_generate(http, host::ModelHost, obj)
         result = try
             lock(host.lock) do
                 engine = host_engine!(host, model)
-                generate_text(engine, prompt; generation_kwargs(opts)...)
+                result = generate_text(engine, prompt; generation_kwargs(opts)...)
+                touch!(host)
+                result
             end
         catch err
             return send_error(http, error_status(err), sprint(showerror, err))
@@ -373,7 +378,9 @@ function handle_openai_completions(http, host::ModelHost, obj)
         result = try
             lock(host.lock) do
                 engine = host_engine!(host, model)
-                generate_text(engine, prompt; generation_kwargs(opts)...)
+                result = generate_text(engine, prompt; generation_kwargs(opts)...)
+                touch!(host)
+                result
             end
         catch err
             return send_error(http, error_status(err), sprint(showerror, err); openai = true)
@@ -392,12 +399,14 @@ function handle_openai_completions(http, host::ModelHost, obj)
     result = try
         lock(host.lock) do
             engine = host_engine!(host, model)
-            generate_text(engine, prompt; generation_kwargs(opts)..., on_token = piece -> begin
+            result = generate_text(engine, prompt; generation_kwargs(opts)..., on_token = piece -> begin
                 stream_write(http, "data: " * JSON3.write((
                     id = id, object = "text_completion", created = created, model = model,
                     choices = [(index = 0, text = piece, finish_reason = nothing)],
                 )) * "\n\n")
             end)
+            touch!(host)
+            result
         end
     catch err
         stream_write(http, "data: " * JSON3.write((error = (message = sprint(showerror, err),),)) * "\n\n")
@@ -415,13 +424,30 @@ function handle_openai_completions(http, host::ModelHost, obj)
     return nothing
 end
 
-function handle_request(http, host::ModelHost; verbose::Bool = false)
+function request_authorized(req, api_key::AbstractString)
+    isempty(api_key) && return true
+    authorization = try
+        HTTP.header(req, "Authorization", "")
+    catch
+        ""
+    end
+    return authorization == "Bearer $(api_key)"
+end
+
+function handle_request(http, host::ModelHost; verbose::Bool = false,
+                        api_key::AbstractString = "")
     req = http.message
     method = req.method
     path = request_path(req.target)
-    body = try
-        String(read(http))
-    catch
+    # GET/HEAD requests have no body; reading the stream waits for one and
+    # hangs health checks and model listings until the client times out.
+    body = if method in ("POST", "PUT", "PATCH")
+        try
+            String(read(http))
+        catch
+            ""
+        end
+    else
         ""
     end
     try
@@ -436,6 +462,11 @@ function handle_request(http, host::ModelHost; verbose::Bool = false)
         HTTP.startwrite(http)
         HTTP.closewrite(http)
         return nothing
+    end
+
+    if !(path in ("/", "/api/version")) && !request_authorized(req, api_key)
+        return send_error(http, 401, "unauthorized";
+                          headers = ["WWW-Authenticate" => "Bearer"])
     end
 
     try
@@ -504,7 +535,12 @@ end
 function serve_hub(host::ModelHost; hostname::AbstractString = default_host(),
                    port::Integer = default_port(), verbose::Bool = false,
                    named_port::Union{Nothing,AbstractString} = HUB_NAMED_PORT,
-                   named_port_timeout::Real = NAMED_PORT_START_TIMEOUT)
+                   named_port_timeout::Real = NAMED_PORT_START_TIMEOUT,
+                   idle_timeout::Real = 0,
+                   api_key::AbstractString = "",
+                   parent_pid::Integer = 0,
+                   on_ready::Union{Nothing,Function} = nothing)
+    api_key = strip(api_key)
     actual_port = choose_serve_port(hostname, port, named_port)
     try
         set_llamacpp_base_url!(openai_base_url(hostname == "0.0.0.0" ? "127.0.0.1" : String(hostname), actual_port))
@@ -513,7 +549,37 @@ function serve_hub(host::ModelHost; hostname::AbstractString = default_host(),
     end
     route_url = named_port === nothing ? nothing :
         register_named_port!(actual_port; name = named_port, timeout = named_port_timeout)
-    handler = http -> handle_request(http, host; verbose = verbose)
+    handler = http -> handle_request(http, host; verbose = verbose, api_key = api_key)
+    idle_stop = Ref(false)
+    if parent_pid > 0 && Sys.isunix()
+        # Core normally stops us with SIGINT. If Core is SIGKILLed there is no
+        # cleanup hook on this side, so watch the parent and exit instead of
+        # leaving an orphan Hub holding the port and models.
+        @async begin
+            while !idle_stop[]
+                sleep(2.0)
+                idle_stop[] && break
+                if ccall(:kill, Cint, (Cint, Cint), parent_pid, 0) != 0
+                    @warn "parent process exited; stopping FlootyHub"
+                    exit(0)
+                end
+            end
+        end
+    end
+    if idle_timeout > 0
+        interval = clamp(idle_timeout / 2, 1.0, 30.0)
+        @async begin
+            while !idle_stop[]
+                sleep(interval)
+                idle_stop[] && break
+                try
+                    unload_idle!(host, idle_timeout)
+                catch err
+                    @warn "idle unload failed" exception = (err, catch_backtrace())
+                end
+            end
+        end
+    end
     write_hub_pid!()
     write_hub_port!(actual_port)
     try
@@ -522,8 +588,15 @@ function serve_hub(host::ModelHost; hostname::AbstractString = default_host(),
         println("  OpenAI base URL: $(openai_base_url(hostname, actual_port))")
         println("  Process ID:      $(getpid())")
         flush(stdout)
-        HTTP.serve(handler, String(hostname), actual_port; stream = true)
+        server = HTTP.listen!(handler, String(hostname), actual_port; stream = true)
+        on_ready === nothing || on_ready()
+        try
+            wait(server)
+        finally
+            close(server)
+        end
     finally
+        idle_stop[] = true
         named_port === nothing || unregister_named_port!(actual_port; name = named_port)
         clear_hub_pid!()
         clear_hub_port!()
