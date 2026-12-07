@@ -205,6 +205,76 @@ function finish_stream(http)
     return nothing
 end
 
+# ─── Optional upstream delegation to llama.cpp's jinja parser ────────────────
+# When FLOOTYHUB_UPSTREAM_URL is set, FlootyHub forwards chat requests VERBATIM
+# to an external llama.cpp server (`llama-server --jinja`) and copies the
+# response back unchanged. This DELEGATES reasoning-content and tool-call
+# parsing to llama.cpp's own template engine, which understands model-specific
+# reasoning channels (e.g. Qwen4) that a hand-rolled ` thinks` splitter cannot —
+# so `reasoning_content` / `tool_calls` arrive clean and nothing leaks into
+# `content`. Default OFF: leave the env unset to keep the in-process engine.
+const HUB_UPSTREAM_URL = get(ENV, "FLOOTYHUB_UPSTREAM_URL", "")
+const HUB_UPSTREAM_MODEL = get(ENV, "FLOOTYHUB_UPSTREAM_MODEL", "")
+
+function upstream_enabled()
+    return !isempty(strip(HUB_UPSTREAM_URL))
+end
+
+function upstream_forward(http, obj; openai::Bool)
+    upstream_enabled() || return false
+    obj isa AbstractDict || return false
+    alias = strip(HUB_UPSTREAM_MODEL)
+    isempty(alias) || (obj["model"] = alias)
+    path = openai ? "/v1/chat/completions" : "/api/chat"
+    url = String(rstrip(HUB_UPSTREAM_URL, '/')) * path
+    body = JSON.json(obj; omit_null = true)
+    streaming = as_bool(json_get(obj, :stream, false))
+    hdrs = ["Content-Type" => "application/json"]
+    if !streaming
+        resp = try
+            HTTP.post(url, hdrs, body; readtimeout = 900)
+        catch err
+            send_error(http, 502, "upstream inference failed: " * sprint(showerror, err);
+                       openai = openai)
+            return true
+        end
+        HTTP.setstatus(http, resp.status)
+        ctype = try
+            String(HTTP.header(resp, "Content-Type", "application/json"))
+        catch
+            "application/json"
+        end
+        write_headers(http, ["Content-Type" => ctype,
+                             "Access-Control-Allow-Origin" => "*"])
+        HTTP.startwrite(http)
+        write(http, resp.body)
+        flush(http.stream)
+        return true
+    end
+    start_stream(http, "text/event-stream")
+    try
+        HTTP.open("POST", url; headers = hdrs) do io
+            write(io, body)
+            closewrite(io)
+            startread(io)
+            while !eof(io)
+                chunk = readavailable(io)
+                isempty(chunk) && continue
+                write(http, chunk)
+                flush(http.stream)
+            end
+        end
+    catch err
+        try
+            write(http, "data: " * JSON.json((error = (message = sprint(showerror, err),),)) * "\n\n")
+            flush(http.stream)
+        catch
+        end
+    end
+    return true
+end
+
+
 function default_model_name_choice(host::ModelHost)
     lock(host.lock) do
         host.engine !== nothing && return host.engine.name
@@ -321,7 +391,17 @@ function run_chat(host::ModelHost, model::AbstractString, messages;
         prompt = chat_prompt(engine, messages; reasoning_effort = opts.reasoning_effort,
                              tools = tools)
         thinking_prefill = endswith(prompt, FlootyLlamaCpp.REASONING_OPEN)
+        # Feed the SAME messages to the parser session so prompt rendering and
+        # output parsing (both via llama.cpp) agree on the reasoning state.
+        recs = IOBuffer()
+        for m in messages
+            r = String(json_get(m, :role, "user"))
+            c = json_get(m, :content, "")
+            cs = c isa AbstractString ? String(c) : JSON.json(c)
+            print(recs, r, '\x1f', cs, '\x1e')
+        end
         result = generate_text(engine, prompt; generation_kwargs(opts)...,
+                               chat_records = String(take!(recs)),
                                on_token = on_token, on_thinking = on_thinking,
                                thinking_prefill = thinking_prefill,
                                parse_tool_calls = tools !== nothing,
@@ -366,6 +446,7 @@ function _openai_assistant_message(content::AbstractString, thinking::AbstractSt
 end
 
 function handle_ollama_chat(http, host::ModelHost, obj)
+    upstream_forward(http, obj; openai = false) && return nothing
     model = as_string(json_get(obj, :model, ""))
     isempty(model) && (model = default_model_name_choice(host))
     isempty(model) && return send_error(http, 400, "no models installed")
@@ -520,6 +601,7 @@ function handle_ollama_generate(http, host::ModelHost, obj)
 end
 
 function handle_openai_chat(http, host::ModelHost, obj)
+    upstream_forward(http, obj; openai = true) && return nothing
     model = as_string(json_get(obj, :model, ""))
     isempty(model) && (model = default_model_name_choice(host))
     isempty(model) && return send_error(http, 400, "no models installed"; openai = true)
@@ -759,7 +841,8 @@ function handle_request(http, host::ModelHost; verbose::Bool = false,
             return send_json(http, 200, (models = models,
                                          loading = host.loading[],
                                          loading_model = host.loading_name[],
-                                         slots = kv_cache_slots()))
+                                         slots = kv_cache_slots(),
+                                         prefix_cache = prefix_cache_stats()))
         elseif method == "GET" && path == "/api/model/slots"
             obj = try
                 json_body(body)
@@ -798,6 +881,8 @@ function handle_request(http, host::ModelHost; verbose::Bool = false,
         elseif method == "POST" && path == "/api/model/gpu-lease"
             obj = json_body(body)
             return send_json(http, 200, _model_gpu_lease!(host, obj))
+        elseif method == "GET" && path == "/api/model/cache/stats"
+            return send_json(http, 200, prefix_cache_stats())
         elseif method == "POST" && path == "/api/model/cache/clear"
             obj = try
                 json_body(body)

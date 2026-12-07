@@ -406,6 +406,15 @@ chain-of-thought into the answer.
 function _render_prompt(::Val{:qwen4exp}, engine::Engine,
                         entries::Vector{ChatEntry}, effort::AbstractString,
                         tools)
+    # Delegate prompt rendering to llama.cpp's REAL template engine (through
+    # FlootyLlamaCpp's shim) so the prompt MATCHES the parser that splits
+    # reasoning/tool calls — otherwise the model's native channel tokens leak.
+    if FlootyLlamaCpp._shim_available()
+        chat = [FlootyLlamaCpp.ChatMessage(e.role == "developer" ? "system" : e.role,
+                                           e.content) for e in entries]
+        return FlootyLlamaCpp.apply_chat_template(engine.model, chat;
+                                                  add_generation_prompt = true)
+    end
     io = IOBuffer()
     print(io, "\u003c|im_start|\u003esystem\nReasoning effort is set to ",
           effort, ".")
@@ -471,6 +480,62 @@ function _render_prompt(::Val, engine::Engine, entries::Vector{ChatEntry},
     end
 end
 
+const PREFIX_KV_ENABLED = Ref(get(ENV, "FLOOTY_PREFIX_KV", "1") in ("1", "true", "yes"))
+const _PREFIX_LOCK = ReentrantLock()
+# One live KV prefix per context (sequence 0), keyed by ctx pointer.
+const _PREFIX_TOKENS = Dict{UInt,Vector{Int32}}()
+const _PREFIX_STATS = Dict{String,Int}("hits" => 0, "misses" => 0, "reused_tokens" => 0)
+
+"""
+    _prefix_slot_prepare!(engine, ptoks) -> (seq_id, n_past)
+
+Reuse the live KV prefix in sequence 0 when the new prompt strictly EXTENDS the
+cached token stream (prefill only the delta at position n_past — M-RoPE safe, no
+trim). Otherwise clear and prefill from 0. Disabled: always clear, prefill from 0.
+"""
+function _prefix_slot_prepare!(engine::Engine, ptoks::Vector{Int32})
+    if !PREFIX_KV_ENABLED[]
+        FlootyLlamaCpp.memory_clear!(engine.ctx)
+        return (0, 0)
+    end
+    return lock(_PREFIX_LOCK) do
+        key = UInt(engine.ctx.ptr)
+        stored = get(_PREFIX_TOKENS, key, Int32[])
+        L = length(stored)
+        if L > 0 && length(ptoks) > L && @views stored[1:L] == ptoks[1:L]
+            _PREFIX_STATS["hits"] += 1
+            _PREFIX_STATS["reused_tokens"] += L
+            return (0, L)
+        end
+        _PREFIX_STATS["misses"] += 1
+        FlootyLlamaCpp.memory_clear!(engine.ctx)
+        return (0, 0)
+    end
+end
+
+function _prefix_slot_finish!(engine::Engine, seq::Int, ptoks::Vector{Int32}, gen_tokens)
+    PREFIX_KV_ENABLED[] || return nothing
+    lock(_PREFIX_LOCK) do
+        _PREFIX_TOKENS[UInt(engine.ctx.ptr)] = vcat(ptoks, gen_tokens)
+    end
+    return nothing
+end
+
+"Snapshot of the prefix-KV cache: hit/miss counts, reused tokens, live prefix."
+function prefix_cache_stats()
+    lock(_PREFIX_LOCK) do
+        slots = count(v -> !isempty(v), values(_PREFIX_TOKENS))
+        return Dict{String,Any}(
+            "enabled" => PREFIX_KV_ENABLED[],
+            "hits" => _PREFIX_STATS["hits"],
+            "misses" => _PREFIX_STATS["misses"],
+            "reused_tokens" => _PREFIX_STATS["reused_tokens"],
+            "slots" => slots,
+        )
+    end
+end
+
+
 function generate_text(engine::Engine, prompt::AbstractString;
                        max_tokens::Int = 256,
                        temperature::Float64 = 0.8,
@@ -484,6 +549,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
                        on_token = nothing,
                        on_thinking = nothing,
                        thinking_prefill::Bool = false,
+                       chat_records::AbstractString = "",
                        parse_tool_calls::Bool = false,
                        should_stop = nothing,
                        deadline_seconds::Float64 = something(
@@ -653,7 +719,10 @@ function generate_text(engine::Engine, prompt::AbstractString;
         lock(engine.lock) do
             # Requests carry the full message history, so a cached KV state from
             # a different request would corrupt the model's context. Clear it.
-            FlootyLlamaCpp.memory_clear!(engine.ctx)
+            ptoks = FlootyLlamaCpp.tokenize(engine.model, String(prompt);
+                                            add_special = false, parse_special = true)
+            slot_seq, slot_past = _prefix_slot_prepare!(engine, ptoks)
+            gen_tokens = Int32[]
             prefill_start[] = time()
             FlootyLlamaCpp.generate(engine.ctx, String(prompt);
                                     n_predict = n_predict,
@@ -664,8 +733,12 @@ function generate_text(engine::Engine, prompt::AbstractString;
                                         (block -> print(tool_text, TOOL_CALL_OPEN,
                                                         block, TOOL_CALL_CLOSE)) : nothing,
                                     thinking_prefill = thinking_prefill,
+                                    chat_records = chat_records,
+                                    seq_id = slot_seq, n_past = slot_past,
+                                    token_sink = gen_tokens,
                                     add_special = false,
                                     parse_special = true)
+            _prefix_slot_finish!(engine, slot_seq, ptoks, gen_tokens)
         end
     finally
         FlootyLlamaCpp.safe_free_sampler(sampler)
