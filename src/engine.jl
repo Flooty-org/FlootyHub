@@ -18,27 +18,99 @@ mutable struct Engine
     lock::ReentrantLock
     n_ctx::Int
     created_at::Float64
+    system::String
+    cache_key::String
+    cache_active::Bool
+    reasoning_effort::String
+end
+
+function _tensor_override_pairs(raw::AbstractString)
+    pairs = Pair{String,String}[]
+    for item in split(String(raw), ','; keepempty = false)
+        eq = findfirst('=', item)
+        eq === nothing && continue
+        pattern = strip(item[1:prevind(item, eq)])
+        device = strip(item[nextind(item, eq):end])
+        (isempty(pattern) || isempty(device)) && continue
+        push!(pairs, pattern => device)
+    end
+    return pairs
+end
+
+function _ggml_type_from_string(raw::AbstractString)
+    isempty(raw) && return nothing
+    name = Symbol("GGML_TYPE_", uppercase(String(raw)))
+    return isdefined(FlootyLlamaCpp.LibLlama, name) ?
+           getfield(FlootyLlamaCpp.LibLlama, name) : nothing
+end
+
+function _flag_value(raw::AbstractString)
+    s = lowercase(strip(String(raw)))
+    return s == "on" || s == "true" || s == "1" ? true :
+           (s == "off" || s == "false" || s == "0" ? false : nothing)
 end
 
 function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
-                n_threads::Int = 4)
+                n_threads::Int = 4, cache_enabled::Bool = true)
     path = model_path(entry)
     path === nothing && error("Model '$(entry.name)' is not installed. Run 'flootyhub pull $(entry.name)'.")
     ensure_backend!()
-    model = FlootyLlamaCpp.load_model(path; n_gpu_layers = n_gpu_layers)
+    defaults = model_defaults(entry)
+    ple = String(get(defaults, "ple", ""))
+    overrides = _tensor_override_pairs(get(defaults, "ot", ""))
+    lazy_raw = String(get(defaults, "lzm", get(defaults, "lazy", "")))
+    model = if isdefined(FlootyLlamaCpp, :_extra_shard_paths)
+        FlootyLlamaCpp.load_model(path; n_gpu_layers = n_gpu_layers,
+                                  ple = isempty(ple) ? nothing : ple,
+                                  tensor_overrides = overrides,
+                                  lazy_mode = isempty(lazy_raw) ? nothing : lazy_raw)
+    else
+        FlootyLlamaCpp.load_model(path; n_gpu_layers = n_gpu_layers)
+    end
+    (model.architecture == "dflash" || is_draft_model_name(entry.name)) &&
+        error("model '$(entry.name)' is a dflash/dspark/dspine draft artifact; it must be paired with its target model, not run standalone")
     train = Int(model.n_ctx_train)
     train > 0 || (train = 4096)
     budget = n_ctx > 0 ? n_ctx : min(4096, max(512, train))
     budget = max(1, min(budget, train))
+    n_batch = something(tryparse(Int, get(defaults, "batch", "")), 512)
+    n_ubatch = something(tryparse(Int, get(defaults, "ubatch", "")), 0)
+    n_parallel = something(tryparse(Int, get(defaults, "np", "")), 1)
+    type_k = _ggml_type_from_string(String(get(defaults, "ctk", "")))
+    type_v = _ggml_type_from_string(String(get(defaults, "ctv", "")))
+    flash_attn = _flag_value(String(get(defaults, "fa", "")))
     ctx = FlootyLlamaCpp.create_context(model; n_ctx = budget,
-                                        n_batch = min(budget, 512),
-                                        n_threads = n_threads)
+                                        n_batch = max(1, n_batch),
+                                        n_ubatch = max(0, n_ubatch),
+                                        n_threads = n_threads,
+                                        n_parallel = max(1, n_parallel),
+                                        type_k = type_k, type_v = type_v,
+                                        flash_attn = flash_attn)
+    cache_key = cache_enabled ? kv_cache_key(entry, Int(ctx.n_ctx)) : ""
+    cache_active = false
+    if !isempty(cache_key)
+        try
+            cache_active = load_kv_cache!(ctx, cache_key)
+        catch
+            cache_active = false
+        end
+    end
+    effort = lowercase(String(get(defaults, "reasoning_effort", "high")))
+    effort in ("xhigh", "high", "low", "off") || (effort = "high")
     return Engine(entry.name, model, ctx, ReentrantLock(),
-                  Int(ctx.n_ctx), time())
+                  Int(ctx.n_ctx), time(), model_system(entry),
+                  cache_key, cache_active, effort)
 end
 
 function close_engine!(engine::Engine)
     lock(engine.lock) do
+        if !isempty(engine.cache_key) && engine.cache_active
+            try
+                save_kv_cache!(engine.ctx, engine.cache_key; name = engine.name, n_ctx = engine.n_ctx)
+            catch err
+                @debug "could not save llama.cpp KV cache" model = engine.name exception = err
+            end
+        end
         FlootyLlamaCpp.safe_free_context(engine.ctx)
         FlootyLlamaCpp.safe_free_model(engine.model)
     end
@@ -116,30 +188,282 @@ function _chat_pairs(messages::AbstractVector)
     return out
 end
 
-function chat_prompt(engine::Engine, messages)
-    chat_prompt(engine, _chat_pairs(messages))
+const TOOL_CALL_OPEN = "\u003c" * "tool_call" * "\u003e"
+const TOOL_CALL_CLOSE = "\u003c/" * "tool_call" * "\u003e"
+
+const METRICS_FILE = joinpath(homedir(), ".flooty", "metrics")
+
+"""
+Publish live generation metrics for the TUI. The Hub is single-threaded while
+generating, so a file (updated atomically) is used instead of an HTTP endpoint.
+"""
+function publish_metrics(; active::Bool, model::AbstractString = "",
+                         phase::AbstractString = "idle", prompt_tokens::Int = 0,
+                         generated::Int = 0, elapsed::Float64 = 0.0,
+                         decode_tps::Float64 = 0.0, prompt_tps::Float64 = 0.0,
+                         start_ts::Float64 = 0.0)
+    mkpath(dirname(METRICS_FILE))
+    tmp = METRICS_FILE * ".tmp"
+    open(tmp, "w") do io
+        println(io, "active=", active ? 1 : 0)
+        println(io, "model=", model)
+        println(io, "phase=", phase)
+        println(io, "prompt_tokens=", prompt_tokens)
+        println(io, "generated=", generated)
+        println(io, "elapsed=", elapsed)
+        println(io, "decode_tps=", decode_tps)
+        println(io, "prompt_tps=", prompt_tps)
+        println(io, "start_ts=", start_ts)
+        println(io, "ts=", time())
+    end
+    mv(tmp, METRICS_FILE; force = true)
+    return
 end
 
-function chat_prompt(engine::Engine, messages::AbstractVector{<:Tuple{<:AbstractString,<:AbstractString}})
-    chat = FlootyLlamaCpp.ChatMessage[]
-    for (role, text) in messages
-        push!(chat, FlootyLlamaCpp.ChatMessage(String(role), String(text)))
-    end
+struct ChatEntry
+    role::String
+    content::String
+    thinking::String
+    tool_calls::Vector{Any}
+    tool_call_id::Union{String,Nothing}
+end
 
+function _content_string(content)
+    content === nothing && return ""
+    content isa AbstractString && return String(content)
+    io = IOBuffer()
+    if content isa AbstractVector
+        for part in content
+            if part isa AbstractString
+                print(io, part)
+            else
+                print(io, as_string(json_get(part, :text, "")))
+            end
+        end
+    else
+        print(io, string(content))
+    end
+    return String(take!(io))
+end
+
+_chat_entries(messages::AbstractVector{<:Tuple{<:AbstractString,<:AbstractString}}) =
+    [ChatEntry(String(r), String(t), "", Any[], nothing) for (r, t) in messages]
+
+function _chat_entries(messages::AbstractVector)
+    out = ChatEntry[]
+    for m in messages
+        role = as_string(json_get(m, :role, "user"))
+        role == "developer" && (role = "system")
+        content = _content_string(json_get(m, :content, ""))
+        thinking = as_string(json_get(m, :thinking,
+                                     json_get(m, :reasoning_content, "")))
+        raw_calls = json_get(m, :tool_calls, nothing)
+        calls = raw_calls isa AbstractVector ? Any[c for c in raw_calls] : Any[]
+        tcid = json_get(m, :tool_call_id, nothing)
+        push!(out, ChatEntry(role, content, thinking, calls,
+                             tcid === nothing ? nothing : as_string(tcid)))
+    end
+    return out
+end
+
+function _normalize_tool(tool)
+    fn = json_get(tool, :function, tool)
+    params = json_get(fn, :parameters, nothing)
+    params isa AbstractVector || return tool
+    props = Dict{String,Any}()
+    required = String[]
+    for p in params
+        name = as_string(json_get(p, :name, ""))
+        isempty(name) && continue
+        entry = Dict{String,Any}("type" => as_string(json_get(p, :type, "string")))
+        desc = as_string(json_get(p, :description, ""))
+        isempty(desc) || (entry["description"] = desc)
+        props[name] = entry
+        json_get(p, :required, false) === true && push!(required, name)
+    end
+    schema = Dict{String,Any}("type" => "object", "properties" => props)
+    isempty(required) || (schema["required"] = required)
+    return Dict{String,Any}(
+        "type" => "function",
+        "function" => Dict{String,Any}(
+            "name" => as_string(json_get(fn, :name, "")),
+            "description" => as_string(json_get(fn, :description, "")),
+            "parameters" => schema,
+        ),
+    )
+end
+
+function _render_tool_defs(io, tools)
+    isempty(tools) && return
+    print(io, "\n\n# Tools\n\nYou may call one or more functions to assist with ",
+          "the user query.\n\nYou are provided with function signatures within ",
+          "\u003ctools\u003e\u003c/tools\u003e XML tags:\n\u003ctools\u003e\n")
+    for tool in tools
+        print(io, JSON.json(_normalize_tool(tool)), "\n")
+    end
+    print(io, "\u003c/tools\u003e\n\nIf you choose to call a function, use exactly ",
+          "this format:\n", TOOL_CALL_OPEN,
+          "\n\u003cfunction={function-name}\u003e\n",
+          "\u003cparameter={parameter-name}\u003e\n{parameter-value}\n",
+          "\u003c/parameter\u003e\n\u003c/function\u003e\n", TOOL_CALL_CLOSE)
+    return
+end
+
+function _render_tool_calls(io, calls)
+    for call in calls
+        fn = json_get(call, :function, call)
+        name = as_string(json_get(fn, :name, ""))
+        args = json_get(fn, :arguments, nothing)
+        if args isa AbstractString
+            args = try
+                JSON.parse(args; dicttype = Dict{String,Any})
+            catch
+                Dict{String,Any}()
+            end
+        end
+        print(io, TOOL_CALL_OPEN, "\n\u003cfunction=", name, "\u003e\n")
+        if args isa AbstractDict
+            for (k, v) in args
+                print(io, "\u003cparameter=", k, "\u003e\n",
+                      v isa AbstractString ? String(v) : JSON.json(v),
+                      "\n\u003c/parameter\u003e\n")
+            end
+        end
+        print(io, "\u003c/function\u003e\n", TOOL_CALL_CLOSE)
+    end
+    return
+end
+
+function _coerce_arg(value::AbstractString)
+    text = strip(value)
+    isempty(text) && return ""
+    looks_structured = any(p -> startswith(text, p), ("{", "[", "\"")) ||
+                       text in ("true", "false", "null") ||
+                       occursin(r"^-?[0-9]", text)
+    looks_structured || return value
+    return try
+        JSON.parse(text)
+    catch
+        value
+    end
+end
+
+function _parse_tool_calls(text::AbstractString)
+    calls = Any[]
+    pos = 1
+    while true
+        i = findnext(TOOL_CALL_OPEN, text, pos)
+        i === nothing && break
+        j = findnext(TOOL_CALL_CLOSE, text, last(i) + 1)
+        j === nothing && break
+        block = text[last(i) + 1:prevind(text, first(j))]
+        m = match(Regex("\u003cfunction=([^>\n]+)\u003e"), block)
+        if m !== nothing
+            name = String(m.captures[1])
+            args = Dict{String,Any}()
+            for pm in eachmatch(Regex("\u003cparameter=([^>\n]+)\u003e\\s*(.*?)\\s*\u003c/parameter\u003e", "s"), block)
+                args[String(pm.captures[1])] = _coerce_arg(String(pm.captures[2]))
+            end
+            push!(calls, Dict{String,Any}(
+                "id" => "call_" * string(uuid4()),
+                "type" => "function",
+                "function" => Dict{String,Any}(
+                    "name" => name,
+                    "arguments" => JSON.json(args),
+                ),
+            ))
+        else
+            parsed = try
+                JSON.parse(strip(block); dicttype = Dict{String,Any})
+            catch
+                nothing
+            end
+            if parsed isa AbstractDict
+                fn = get(parsed, "function", parsed)
+                name = String(get(fn, "name", ""))
+                args = get(fn, "arguments", Dict{String,Any}())
+                args isa AbstractString || (args = JSON.json(args))
+                push!(calls, Dict{String,Any}(
+                    "id" => String(get(parsed, "id", "call_" * string(uuid4()))),
+                    "type" => "function",
+                    "function" => Dict{String,Any}("name" => name,
+                                                   "arguments" => args),
+                ))
+            end
+        end
+        pos = last(j) + 1
+    end
+    return calls
+end
+
+"""
+Architecture-dispatched chat prompt rendering. The `qwen4exp` specialization
+renders the format explicitly because llama.cpp's built-in template engine
+falls back to plain ChatML for it, which omits the `Reasoning effort` system
+line and the ` thinking` assistant prefill; the model then leaks its
+chain-of-thought into the answer.
+"""
+function _render_prompt(::Val{:qwen4exp}, engine::Engine,
+                        entries::Vector{ChatEntry}, effort::AbstractString,
+                        tools)
+    io = IOBuffer()
+    print(io, "\u003c|im_start|\u003esystem\nReasoning effort is set to ",
+          effort, ".")
+    _render_tool_defs(io, tools)
+    print(io, "\u003c|im_end|\u003e\n")
+    for e in entries
+        role = e.role == "developer" ? "system" : e.role
+        if role == "assistant"
+            print(io, "\u003c|im_start|\u003eassistant\n",
+                  FlootyLlamaCpp.REASONING_OPEN, e.thinking,
+                  FlootyLlamaCpp.REASONING_CLOSE, e.content)
+            _render_tool_calls(io, e.tool_calls)
+            print(io, "\u003c|im_end|\u003e\n")
+        elseif role == "tool"
+            print(io, "\u003c|im_start|\u003etool\n", e.content,
+                  "\n\u003c|im_end|\u003e\n")
+        else
+            print(io, "\u003c|im_start|\u003e", role, "\n", e.content,
+                  "\u003c|im_end|\u003e\n")
+        end
+    end
+    print(io, "\u003c|im_start|\u003eassistant\n", FlootyLlamaCpp.REASONING_OPEN)
+    effort == "off" && print(io, FlootyLlamaCpp.REASONING_CLOSE)
+    return String(take!(io))
+end
+
+function chat_prompt(engine::Engine, messages;
+                     reasoning_effort = engine.reasoning_effort,
+                     tools = nothing)
+    entries = _chat_entries(messages)
+    if !isempty(engine.system) && !any(e -> e.role == "system", entries)
+        pushfirst!(entries, ChatEntry("system", engine.system, "", Any[], nothing))
+    end
+    effort = lowercase(String(reasoning_effort))
+    effort in ("xhigh", "high", "low", "off") || (effort = "high")
+    tool_list = tools === nothing ? Any[] :
+                (tools isa AbstractVector ? Any[t for t in tools] : Any[])
+    architecture = Symbol(engine.model.architecture)
+    return _render_prompt(Val(architecture), engine, entries, effort, tool_list)
+end
+
+function _render_prompt(::Val, engine::Engine, entries::Vector{ChatEntry},
+                        effort::AbstractString, tools)
+    chat = [FlootyLlamaCpp.ChatMessage(e.role, e.content) for e in entries]
     try
         return FlootyLlamaCpp.apply_chat_template(engine.model, chat;
                                                   add_generation_prompt = true)
     catch
         io = IOBuffer()
-        for m in chat
-            if m.role == "system"
-                println(io, m.content)
-            elseif m.role == "assistant"
-                println(io, "Assistant: ", m.content)
-            elseif m.role == "tool"
-                println(io, "Tool: ", m.content)
+        for e in entries
+            if e.role == "system"
+                println(io, e.content)
+            elseif e.role == "assistant"
+                println(io, "Assistant: ", e.content)
+            elseif e.role == "tool"
+                println(io, "Tool: ", e.content)
             else
-                println(io, "User: ", m.content)
+                println(io, "User: ", e.content)
             end
         end
         print(io, "Assistant:")
@@ -157,9 +481,23 @@ function generate_text(engine::Engine, prompt::AbstractString;
                        presence_penalty::Float64 = 0.0,
                        seed::UInt32 = UInt32(0),
                        stop::Vector{String} = String[],
-                       on_token = nothing)
+                       on_token = nothing,
+                       on_thinking = nothing,
+                       thinking_prefill::Bool = false,
+                       parse_tool_calls::Bool = false,
+                       should_stop = nothing,
+                       deadline_seconds::Float64 = something(
+                           tryparse(Float64, get(ENV, "FLOOTY_MAX_GENERATION_SECONDS", "")),
+                           120.0),
+                       prefill_seconds::Float64 = something(
+                           tryparse(Float64, get(ENV, "FLOOTY_MAX_PREFILL_SECONDS", "")),
+                           300.0))
+    start_ts = time()
+    started = time_ns()
     prompt_tokens = length(FlootyLlamaCpp.tokenize(engine.model, String(prompt);
                                                    add_special=false, parse_special=true))
+    publish_metrics(active = true, model = engine.name, phase = "prefill",
+                    prompt_tokens = prompt_tokens, start_ts = start_ts)
     available = engine.n_ctx - prompt_tokens - 4
     available > 0 || throw(ArgumentError(
         "prompt uses $(prompt_tokens) tokens but the model context is $(engine.n_ctx); " *
@@ -171,17 +509,119 @@ function generate_text(engine::Engine, prompt::AbstractString;
     max_stop = isempty(stops) ? 0 : maximum(length, stops)
     pending = ""
     output = IOBuffer()
+    thinking_out = IOBuffer()
     eval_count = Ref(0)
     stop_hit = Ref(false)
+    cancelled = Ref(false)
+    # Prefill can legitimately take minutes for a large Pi context; the decode
+    # deadline only starts once the first token arrives.
+    deadline = start_ts + max(1.0, prefill_seconds)
+    first_token = Ref(0.0)
+    prefill_start = Ref(0.0)
+    last_pub = Ref(0.0)
 
-    emit(text) = begin
-        isempty(text) && return
+    function publish_progress()
+        now = time()
+        now - last_pub[] < 0.5 && return
+        last_pub[] = now
+        if first_token[] == 0.0 && eval_count[] > 0
+            first_token[] = now
+            deadline = max(deadline, now + max(1.0, deadline_seconds))
+        end
+        ft = first_token[]
+        el = (time_ns() - started) / 1e9
+        dec = ft > 0 ? eval_count[] / max(now - ft, 0.001) : 0.0
+        ptps = ft > 0 && prefill_start[] > 0 ?
+               prompt_tokens / max(ft - prefill_start[], 0.001) : 0.0
+        publish_metrics(active = true, model = engine.name,
+                        phase = ft > 0 ? "decode" : "prefill",
+                        prompt_tokens = prompt_tokens, generated = eval_count[],
+                        elapsed = el, decode_tps = dec, prompt_tps = ptps,
+                        start_ts = start_ts)
+    end
+
+    function check_cancel()
+        if time() > deadline || (should_stop !== nothing && should_stop())
+            cancelled[] = true
+            return false
+        end
+        return true
+    end
+
+    emit_visible(text) = begin
+        isempty(text) && return true
+        check_cancel() || return false
+        eval_count[] += 1
+        publish_progress()
         write(output, text)
         on_token === nothing || on_token(text)
+        return true
+    end
+
+    emit_thinking(text) = begin
+        isempty(text) && return true
+        check_cancel() || return false
+        eval_count[] += 1
+        publish_progress()
+        write(thinking_out, text)
+        on_thinking === nothing || on_thinking(text)
+        return true
+    end
+
+    tool_text = IOBuffer()
+    tool_state = :normal
+    tool_buf = ""
+
+    function route_tools(text)
+        check_cancel() || return false
+        tool_buf *= text
+        while !isempty(tool_buf)
+            if tool_state === :normal
+                idx = findfirst(TOOL_CALL_OPEN, tool_buf)
+                if idx !== nothing
+                    before = tool_buf[1:prevind(tool_buf, first(idx))]
+                    emit_visible(before) || return false
+                    tool_buf = tool_buf[nextind(tool_buf, last(idx)):end]
+                    tool_state = :inside
+                else
+                    keep = length(TOOL_CALL_OPEN) - 1
+                    n = length(tool_buf)
+                    if n > keep
+                        cut = prevind(tool_buf, n - keep + 1)
+                        emit_visible(tool_buf[1:prevind(tool_buf, cut)]) || return false
+                        tool_buf = tool_buf[cut:end]
+                    end
+                    return true
+                end
+            else
+                idx = findfirst(TOOL_CALL_CLOSE, tool_buf)
+                if idx !== nothing
+                    print(tool_text, tool_buf[1:prevind(tool_buf, first(idx))])
+                    tool_buf = tool_buf[nextind(tool_buf, last(idx)):end]
+                    tool_state = :normal
+                else
+                    keep = length(TOOL_CALL_CLOSE) - 1
+                    n = length(tool_buf)
+                    if n > keep
+                        cut = prevind(tool_buf, n - keep + 1)
+                        print(tool_text, tool_buf[1:prevind(tool_buf, cut)])
+                        tool_buf = tool_buf[cut:end]
+                    end
+                    return true
+                end
+            end
+        end
+        return true
+    end
+
+    function emit(text)
+        isempty(text) && return true
+        check_cancel() || return false
+        return parse_tool_calls ? route_tools(text) : emit_visible(text)
     end
 
     function feed(piece)
-        eval_count[] += 1
+        check_cancel() || return false
         pending *= piece
         if max_stop > 0
             hit = 0
@@ -191,7 +631,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
                 (hit == 0 || first(r) < hit) && (hit = first(r))
             end
             if hit > 0
-                hit > 1 && emit(pending[1:prevind(pending, hit)])
+                hit > 1 && (emit(pending[1:prevind(pending, hit)]) || return false)
                 pending = ""
                 stop_hit[] = true
                 return false
@@ -199,36 +639,69 @@ function generate_text(engine::Engine, prompt::AbstractString;
             if length(pending) > max_stop
                 keep = max_stop
                 n = length(pending) - keep
-                emit(first(pending, n))
+                emit(first(pending, n)) || return false
                 pending = last(pending, keep)
             end
         else
-            emit(pending)
+            emit(pending) || return false
             pending = ""
         end
         return true
     end
 
-    started = time_ns()
     try
         lock(engine.lock) do
+            # Requests carry the full message history, so a cached KV state from
+            # a different request would corrupt the model's context. Clear it.
             FlootyLlamaCpp.memory_clear!(engine.ctx)
+            prefill_start[] = time()
             FlootyLlamaCpp.generate(engine.ctx, String(prompt);
                                     n_predict = n_predict,
                                     sampler = sampler,
                                     callback = feed,
+                                    on_thinking = emit_thinking,
+                                    on_tool_call = parse_tool_calls ?
+                                        (block -> print(tool_text, TOOL_CALL_OPEN,
+                                                        block, TOOL_CALL_CLOSE)) : nothing,
+                                    thinking_prefill = thinking_prefill,
                                     add_special = false,
                                     parse_special = true)
         end
     finally
         FlootyLlamaCpp.safe_free_sampler(sampler)
+        el = (time_ns() - started) / 1e9
+        ft = first_token[]
+        publish_metrics(active = false, model = engine.name, phase = "idle",
+                        prompt_tokens = prompt_tokens, generated = eval_count[],
+                        elapsed = el,
+                        decode_tps = ft > 0 ? eval_count[] / max(time() - ft, 0.001) : 0.0,
+                        prompt_tps = ft > 0 && prefill_start[] > 0 ?
+                                     prompt_tokens / max(ft - prefill_start[], 0.001) : 0.0,
+                        start_ts = start_ts)
     end
-    isempty(pending) || emit(pending)
-    finish = stop_hit[] ? "stop" : (eval_count[] >= n_predict ? "length" : "stop")
+    if cancelled[]
+        pending = ""
+    else
+        isempty(pending) || emit(pending)
+    end
+    if parse_tool_calls && !isempty(tool_buf)
+        if tool_state === :inside
+            print(tool_text, tool_buf)
+        else
+            emit_visible(tool_buf)
+        end
+        tool_buf = ""
+    end
+    isempty(engine.cache_key) || (engine.cache_active = true)
+    finish = (cancelled[] || stop_hit[]) ? "stop" :
+             (eval_count[] >= n_predict ? "length" : "stop")
     elapsed = time_ns() - started
     text = String(take!(output))
+    calls = parse_tool_calls ? _parse_tool_calls(String(take!(tool_text))) : Any[]
     return (
         text = text,
+        thinking = String(take!(thinking_out)),
+        tool_calls = calls,
         prompt_tokens = prompt_tokens,
         eval_count = eval_count[],
         finish_reason = finish,
@@ -245,11 +718,13 @@ mutable struct ModelHost
     loading::Ref{Bool}
     loading_name::Ref{String}
     last_used::Ref{Float64}
+    cache_enabled::Bool
 end
 
-ModelHost(; n_ctx::Int = 0, n_gpu_layers::Int = 99, n_threads::Int = 4) =
+ModelHost(; n_ctx::Int = 0, n_gpu_layers::Int = 99, n_threads::Int = 4,
+          cache_enabled::Bool = true) =
     ModelHost(ReentrantLock(), nothing, n_ctx, n_gpu_layers, n_threads,
-              Ref(false), Ref(""), Ref(0.0))
+              Ref(false), Ref(""), Ref(0.0), Bool(cache_enabled))
 
 touch!(host::ModelHost) = (host.last_used[] = time(); nothing)
 
@@ -272,10 +747,22 @@ function host_engine!(host::ModelHost, name::AbstractString)
                 touch!(host)
                 return host.engine
             end
-            host.engine === nothing || close_engine!(host.engine)
-            host.engine = Engine(entry; n_ctx = host.n_ctx,
-                                 n_gpu_layers = host.n_gpu_layers,
-                                 n_threads = host.n_threads)
+            old = host.engine
+            host.engine = nothing
+            old === nothing || close_engine!(old)
+            try
+                defaults = model_defaults(entry)
+                n_ctx_default = something(tryparse(Int, get(defaults, "ctx", "")), host.n_ctx)
+                n_gpu_default = something(tryparse(Int, get(defaults, "ngl", get(defaults, "gpu", ""))), host.n_gpu_layers)
+                n_threads_default = something(tryparse(Int, get(defaults, "threads", "")), host.n_threads)
+                host.engine = Engine(entry; n_ctx = n_ctx_default,
+                                     n_gpu_layers = n_gpu_default,
+                                     n_threads = n_threads_default,
+                                     cache_enabled = host.cache_enabled)
+            catch
+                host.engine = nothing
+                rethrow()
+            end
             touch!(host)
             return host.engine
         end
@@ -283,6 +770,36 @@ function host_engine!(host::ModelHost, name::AbstractString)
         host.loading[] = false
         host.loading_name[] = ""
     end
+end
+
+"Save the active model's KV slot, then release its context/model from GPU/CPU memory."
+function unload_model!(host::ModelHost; save::Bool = true)::Bool
+    lock(host.lock) do
+        engine = host.engine
+        engine === nothing && return false
+        host.engine = nothing
+        if save && !isempty(engine.cache_key) && engine.cache_active
+            try
+                save_kv_cache!(engine.ctx, engine.cache_key;
+                               name = engine.name, n_ctx = engine.n_ctx)
+            catch err
+                @debug "could not save llama.cpp KV cache" model = engine.name exception = err
+                try
+                    remove_kv_cache!(engine.name)
+                catch
+                end
+            end
+        end
+        FlootyLlamaCpp.safe_free_context(engine.ctx)
+        FlootyLlamaCpp.safe_free_model(engine.model)
+        return true
+    end
+end
+
+"Switch the active model, saving the current slot first. Returns its loaded info."
+function preload_model!(host::ModelHost, name::AbstractString)
+    engine = host_engine!(host, name)
+    return loaded_model_info(host)
 end
 
 function unload_idle!(host::ModelHost, timeout::Real)

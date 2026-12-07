@@ -4,6 +4,147 @@ const CORS_HEADERS = [
     "Access-Control-Allow-Methods" => "GET, POST, OPTIONS",
 ]
 
+function _tegrastats_gpu()
+    bin = Sys.which("tegrastats")
+    if bin === nothing
+        candidate = "/usr/bin/tegrastats"
+        bin = isfile(candidate) ? candidate : nothing
+    end
+    bin === nothing && return Dict{String,Any}()
+    output = try
+        read(ignorestatus(`timeout 2 $bin --interval 1000`), String)
+    catch
+        try
+            open(`$bin --interval 1000`, "r") do io
+                readline(io)
+            end
+        catch
+            return Dict{String,Any}()
+        end
+    end
+    isempty(output) && return Dict{String,Any}()
+    info = Dict{String,Any}("source" => "tegrastats", "raw" => strip(output))
+    m = match(r"RAM\s+(\d+)/(\d+)MB", output)
+    if m !== nothing
+        info["ram_used_mb"] = parse(Int, m.captures[1])
+        info["ram_total_mb"] = parse(Int, m.captures[2])
+    end
+    m = match(r"SWAP\s+(\d+)/(\d+)MB", output)
+    if m !== nothing
+        info["swap_used_mb"] = parse(Int, m.captures[1])
+        info["swap_total_mb"] = parse(Int, m.captures[2])
+    end
+    m = match(r"GR3D_FREQ\s+(\d+)%", output)
+    m !== nothing && (info["gpu_util_percent"] = parse(Int, m.captures[1]))
+    m = match(r"GPU@([0-9.]+)C", output)
+    m !== nothing && (info["gpu_temp_c"] = parse(Float64, m.captures[1]))
+    return info
+end
+
+function _nvidia_smi_gpu()
+    bin = Sys.which("nvidia-smi")
+    if bin === nothing
+        candidate = "/usr/bin/nvidia-smi"
+        bin = isfile(candidate) ? candidate : nothing
+    end
+    bin === nothing && return Dict{String,Any}()
+    raw = try
+        read(`$bin --query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu --format=csv,noheader,nounits`, String)
+    catch
+        return Dict{String,Any}()
+    end
+    parts = [strip(x) for x in split(first(split(raw, '\n')), ',')]
+    length(parts) < 6 && return Dict{String,Any}()
+    return Dict{String,Any}(
+        "source" => "nvidia-smi", "name" => parts[1],
+        "ram_total_mb" => tryparse(Int, parts[2]), "ram_used_mb" => tryparse(Int, parts[3]),
+        "ram_free_mb" => tryparse(Int, parts[4]),
+        "gpu_util_percent" => tryparse(Int, parts[5]),
+        "gpu_temp_c" => tryparse(Float64, parts[6]),
+        "raw" => strip(first(split(raw, '\n'))),
+    )
+end
+
+function _gpu_status(host::ModelHost)
+    info = _nvidia_smi_gpu()
+    isempty(info) && (info = _tegrastats_gpu())
+    info["loaded_model"] = loaded_model_info(host; blocking = false)
+    info["saved_slots"] = kv_cache_slots()
+    isempty(info) && (info["source"] = "unavailable")
+    return info
+end
+
+function _run_gpu_lease_command(cmd::AbstractString, timeout::Real; max_bytes::Integer = 8 * 1024 * 1024)
+    isempty(strip(cmd)) && return (ok = false, output = "no command", error = "", exitcode = -1, timed_out = false)
+    out = IOBuffer()
+    err = IOBuffer()
+    proc = try
+        run(pipeline(`/bin/sh -c $cmd`; stdout = out, stderr = err); wait = false)
+    catch e
+        return (ok = false, output = "", error = sprint(showerror, e), exitcode = -1, timed_out = false)
+    end
+    deadline = time() + max(1.0, Float64(timeout))
+    timed_out = false
+    while !Base.process_running(proc)
+        sleep(0.05)
+    end
+    while Base.process_running(proc) && time() < deadline
+        sleep(0.1)
+    end
+    if Base.process_running(proc)
+        timed_out = true
+        try; kill(proc, Base.SIGTERM); catch; end
+        for _ in 1:50
+            Base.process_running(proc) || break
+            sleep(0.1)
+        end
+        Base.process_running(proc) && try; kill(proc, Base.SIGKILL); catch; end
+    end
+    exitcode = try
+        wait(proc)
+        0
+    catch e
+        e isa Base.ProcessFailedException ? Int(e.exitcode) : -1
+    end
+    output = String(take!(out))
+    error = String(take!(err))
+    length(output) > max_bytes && (output = first(output, max_bytes) * "\n[truncated]")
+    length(error) > max_bytes && (error = first(error, max_bytes) * "\n[truncated]")
+    return (ok = exitcode == 0 && !timed_out, output = output,
+            error = error, exitcode = exitcode, timed_out = timed_out)
+end
+
+function _model_gpu_lease!(host::ModelHost, obj)
+    cmd = as_string(json_get(obj, :cmd, json_get(obj, :command, "")))
+    timeout = try
+        Float64(json_get(obj, :timeout, 600.0))
+    catch
+        600.0
+    end
+    loaded = loaded_model_info(host; blocking = false)
+    name = as_string(json_get(obj, :model, loaded === nothing ? "" : loaded.name))
+    saved_slot = loaded !== nothing
+    unloaded = saved_slot && unload_model!(host; save = true)
+    result = try
+        _run_gpu_lease_command(cmd, timeout)
+    finally
+        if !isempty(name)
+            try
+                preload_model!(host, name)
+            catch err
+                @warn "GPU lease failed to reload model" model = name exception = err
+            end
+        end
+    end
+    return (success = result.ok, command = cmd, timeout_s = timeout,
+            saved_slot = saved_slot, unloaded = unloaded,
+            reloaded = !isempty(name), timed_out = result.timed_out,
+            exitcode = result.exitcode, output = result.output,
+            error = result.error,
+            loaded = loaded_model_info(host; blocking = false),
+            slots = kv_cache_slots())
+end
+
 function request_path(target::AbstractString)
     return String(first(split(String(target), '?'; limit = 2)))
 end
@@ -29,7 +170,7 @@ function send_bytes(http, status::Int, body::AbstractString;
 end
 
 send_json(http, status::Int, obj; headers = Pair{String,String}[]) =
-    send_bytes(http, status, JSON3.write(obj); headers = headers)
+    send_bytes(http, status, JSON.json(obj); headers = headers)
 
 error_status(err) = err isa ArgumentError ? 400 : 500
 
@@ -56,10 +197,7 @@ end
 
 function stream_write(http, data::AbstractString)
     write(http, data)
-    try
-        flush(http.stream)
-    catch
-    end
+    flush(http.stream)
     return nothing
 end
 
@@ -122,9 +260,13 @@ end
 function request_options(obj; openai::Bool = false)
     opts = json_get(obj, :options, nothing)
     source = opts === nothing ? obj : opts
+    model_name = String(something(json_get(obj, :model, nothing),
+                                  json_get(obj, :name, nothing), ""))
+    entry = isempty(model_name) ? nothing : model_entry(model_name)
+    defaults = entry === nothing ? Dict{String,String}() : model_defaults(entry)
     getopt(key, default) = begin
         v = json_get(source, key, nothing)
-        v === nothing ? default : v
+        v === nothing ? get(defaults, key, default) : v
     end
     max_tokens = openai ?
         as_int(json_get(obj, :max_completion_tokens,
@@ -137,6 +279,9 @@ function request_options(obj; openai::Bool = false)
     min_p = Float64(getopt(:min_p, 0.05))
     repeat_penalty = Float64(getopt(:repeat_penalty, 1.1))
     seed_value = as_int(getopt(:seed, 0))
+    reasoning_effort = lowercase(String(getopt(:reasoning_effort,
+                                               get(defaults, "reasoning_effort", "high"))))
+    reasoning_effort in ("xhigh", "high", "low", "off") || (reasoning_effort = "high")
     return (
         max_tokens = max_tokens,
         temperature = temperature,
@@ -148,6 +293,7 @@ function request_options(obj; openai::Bool = false)
         presence_penalty = Float64(getopt(:presence_penalty, 0.0)),
         seed = UInt32(seed_value & 0xffffffff),
         stop = as_stops(json_get(obj, :stop, nothing)),
+        reasoning_effort = reasoning_effort,
     )
 end
 
@@ -167,14 +313,56 @@ function generation_kwargs(opts)
 end
 
 function run_chat(host::ModelHost, model::AbstractString, messages;
-                  on_token = nothing, opts = request_options((;)))
+                  on_token = nothing, on_thinking = nothing, tools = nothing,
+                  should_stop = nothing,
+                  opts = request_options((;)))
     lock(host.lock) do
         engine = host_engine!(host, model)
-        prompt = chat_prompt(engine, messages)
-        result = generate_text(engine, prompt; generation_kwargs(opts)..., on_token = on_token)
+        prompt = chat_prompt(engine, messages; reasoning_effort = opts.reasoning_effort,
+                             tools = tools)
+        thinking_prefill = endswith(prompt, FlootyLlamaCpp.REASONING_OPEN)
+        result = generate_text(engine, prompt; generation_kwargs(opts)...,
+                               on_token = on_token, on_thinking = on_thinking,
+                               thinking_prefill = thinking_prefill,
+                               parse_tool_calls = tools !== nothing,
+                               should_stop = should_stop)
         touch!(host)
         return result
     end
+end
+
+function _ollama_tool_call(call)
+    fn = json_get(call, :function, call)
+    name = as_string(json_get(fn, :name, ""))
+    args = json_get(fn, :arguments, Dict{String,Any}())
+    if args isa AbstractString
+        args = try
+            JSON.parse(args; dicttype = Dict{String,Any})
+        catch
+            Dict{String,Any}()
+        end
+    end
+    data = Dict{String,Any}("function" => Dict{String,Any}("name" => name,
+                                                           "arguments" => args))
+    id = json_get(call, :id, nothing)
+    id === nothing || (data["id"] = as_string(id))
+    return data
+end
+
+function _assistant_message(content::AbstractString, thinking::AbstractString,
+                            calls = Any[])
+    message = Dict{String,Any}("role" => "assistant", "content" => content)
+    isempty(thinking) || (message["thinking"] = thinking)
+    isempty(calls) || (message["tool_calls"] = [_ollama_tool_call(c) for c in calls])
+    return message
+end
+
+function _openai_assistant_message(content::AbstractString, thinking::AbstractString,
+                                   calls = Any[])
+    message = Dict{String,Any}("role" => "assistant", "content" => content)
+    isempty(thinking) || (message["reasoning_content"] = thinking)
+    isempty(calls) || (message["tool_calls"] = calls)
+    return message
 end
 
 function handle_ollama_chat(http, host::ModelHost, obj)
@@ -184,22 +372,25 @@ function handle_ollama_chat(http, host::ModelHost, obj)
     messages = json_get(obj, :messages, nothing)
     messages === nothing && return send_error(http, 400, "messages is required")
     opts = request_options(obj)
+    tools = json_get(obj, :tools, nothing)
     streaming = as_bool(json_get(obj, :stream, true))
     created = now_rfc3339()
     id = "chatcmpl-" * string(time_ns())
 
     if !streaming
         result = try
-            run_chat(host, model, collect(messages); opts = opts)
+            run_chat(host, model, collect(messages); opts = opts, tools = tools,
+                     should_stop = () -> !isopen(http))
         catch err
             return send_error(http, error_status(err), sprint(showerror, err))
         end
         return send_json(http, 200, (
             model = model,
             created_at = created,
-            message = (role = "assistant", content = result.text),
+            message = _assistant_message(result.text, result.thinking,
+                                         result.tool_calls),
             done = true,
-            done_reason = result.finish_reason,
+            done_reason = isempty(result.tool_calls) ? result.finish_reason : "tool_calls",
             total_duration = result.duration_ns,
             load_duration = 0,
             prompt_eval_count = result.prompt_tokens,
@@ -211,25 +402,43 @@ function handle_ollama_chat(http, host::ModelHost, obj)
 
     start_stream(http, "application/x-ndjson")
     result = try
-        run_chat(host, model, collect(messages); opts = opts, on_token = piece -> begin
-            stream_write(http, JSON3.write((
+        run_chat(host, model, collect(messages); opts = opts, tools = tools,
+                 should_stop = () -> !isopen(http),
+                 on_token = piece -> begin
+            stream_write(http, JSON.json((
                 model = model,
                 created_at = created,
                 message = (role = "assistant", content = piece),
                 done = false,
             )) * "\n")
+        end,
+                 on_thinking = piece -> begin
+            stream_write(http, JSON.json((
+                model = model,
+                created_at = created,
+                message = (role = "assistant", content = "", thinking = piece),
+                done = false,
+            )) * "\n")
         end)
     catch err
-        stream_write(http, JSON3.write((error = sprint(showerror, err),)) * "\n")
+        stream_write(http, JSON.json((error = sprint(showerror, err),)) * "\n")
         finish_stream(http)
         return nothing
     end
-    stream_write(http, JSON3.write((
+    if !isempty(result.tool_calls)
+        stream_write(http, JSON.json((
+            model = model,
+            created_at = created,
+            message = _assistant_message("", "", result.tool_calls),
+            done = false,
+        )) * "\n")
+    end
+    stream_write(http, JSON.json((
         model = model,
         created_at = now_rfc3339(),
         message = (role = "assistant", content = ""),
         done = true,
-        done_reason = result.finish_reason,
+        done_reason = isempty(result.tool_calls) ? result.finish_reason : "tool_calls",
         total_duration = result.duration_ns,
         load_duration = 0,
         prompt_eval_count = result.prompt_tokens,
@@ -255,7 +464,8 @@ function handle_ollama_generate(http, host::ModelHost, obj)
         result = try
             lock(host.lock) do
                 engine = host_engine!(host, model)
-                result = generate_text(engine, prompt; generation_kwargs(opts)...)
+                result = generate_text(engine, prompt; generation_kwargs(opts)...,
+                                       should_stop = () -> !isopen(http))
                 touch!(host)
                 result
             end
@@ -279,8 +489,9 @@ function handle_ollama_generate(http, host::ModelHost, obj)
     result = try
         lock(host.lock) do
             engine = host_engine!(host, model)
-            generate_text(engine, prompt; generation_kwargs(opts)..., on_token = piece -> begin
-                stream_write(http, JSON3.write((
+            generate_text(engine, prompt; generation_kwargs(opts)...,
+                          should_stop = () -> !isopen(http), on_token = piece -> begin
+                stream_write(http, JSON.json((
                     model = model,
                     created_at = created,
                     response = piece,
@@ -289,11 +500,11 @@ function handle_ollama_generate(http, host::ModelHost, obj)
             end)
         end
     catch err
-        stream_write(http, JSON3.write((error = sprint(showerror, err),)) * "\n")
+        stream_write(http, JSON.json((error = sprint(showerror, err),)) * "\n")
         finish_stream(http)
         return nothing
     end
-    stream_write(http, JSON3.write((
+    stream_write(http, JSON.json((
         model = model,
         created_at = now_rfc3339(),
         response = "",
@@ -315,13 +526,15 @@ function handle_openai_chat(http, host::ModelHost, obj)
     messages = json_get(obj, :messages, nothing)
     messages === nothing && return send_error(http, 400, "messages is required"; openai = true)
     opts = request_options(obj; openai = true)
+    tools = json_get(obj, :tools, nothing)
     streaming = as_bool(json_get(obj, :stream, false))
     created = floor(Int, time())
     id = "chatcmpl-" * string(time_ns())
 
     if !streaming
         result = try
-            run_chat(host, model, collect(messages); opts = opts)
+            run_chat(host, model, collect(messages); opts = opts, tools = tools,
+                     should_stop = () -> !isopen(http))
         catch err
             return send_error(http, error_status(err), sprint(showerror, err); openai = true)
         end
@@ -331,8 +544,10 @@ function handle_openai_chat(http, host::ModelHost, obj)
             created = created,
             model = model,
             choices = [(index = 0,
-                        message = (role = "assistant", content = result.text),
-                        finish_reason = result.finish_reason == "length" ? "length" : "stop")],
+                        message = _openai_assistant_message(result.text, result.thinking,
+                                                            result.tool_calls),
+                        finish_reason = !isempty(result.tool_calls) ? "tool_calls" :
+                                        (result.finish_reason == "length" ? "length" : "stop"))],
             usage = (prompt_tokens = result.prompt_tokens,
                      completion_tokens = result.eval_count,
                      total_tokens = result.prompt_tokens + result.eval_count),
@@ -341,14 +556,46 @@ function handle_openai_chat(http, host::ModelHost, obj)
 
     start_stream(http, "text/event-stream")
     function sse(obj)
-        stream_write(http, "data: " * JSON3.write(obj) * "\n\n")
+        stream_write(http, "data: " * JSON.json(obj) * "\n\n")
     end
     sse((id = id, object = "chat.completion.chunk", created = created, model = model,
          choices = [(index = 0, delta = (role = "assistant",), finish_reason = nothing)]))
+    # Hot/cold status markers before generation begins. Clients that do not
+    # understand the extra `flooty` field see an empty-content no-op delta.
+    name = strip_provider_prefix(model)
+    cold = lock(host.lock) do
+        engine = host.engine
+        engine === nothing || engine.name != name
+    end
+    if cold
+        sse((id = id, object = "chat.completion.chunk", created = created, model = model,
+             choices = [(index = 0, delta = (content = "",), finish_reason = nothing)],
+             flooty = (status = "model_loading", model = name)))
+        # Load now so later `run_chat` host_engine! hits the fast path.
+        try
+            lock(host.lock) do
+                host_engine!(host, name)
+            end
+            sse((id = id, object = "chat.completion.chunk", created = created, model = model,
+                 choices = [(index = 0, delta = (content = "",), finish_reason = nothing)],
+                 flooty = (status = "model_ready", model = name)))
+        catch err
+            sse((error = (message = sprint(showerror, err), type = "server_error"),))
+            stream_write(http, "data: [DONE]\n\n")
+            finish_stream(http)
+            return nothing
+        end
+    end
     result = try
-        run_chat(host, model, collect(messages); opts = opts, on_token = piece -> begin
+        run_chat(host, model, collect(messages); opts = opts, tools = tools,
+                 should_stop = () -> !isopen(http),
+                 on_token = piece -> begin
             sse((id = id, object = "chat.completion.chunk", created = created, model = model,
                  choices = [(index = 0, delta = (content = piece,), finish_reason = nothing)]))
+        end,
+                 on_thinking = piece -> begin
+            sse((id = id, object = "chat.completion.chunk", created = created, model = model,
+                 choices = [(index = 0, delta = (reasoning_content = piece,), finish_reason = nothing)]))
         end)
     catch err
         sse((error = (message = sprint(showerror, err), type = "server_error"),))
@@ -356,9 +603,15 @@ function handle_openai_chat(http, host::ModelHost, obj)
         finish_stream(http)
         return nothing
     end
+    if !isempty(result.tool_calls)
+        sse((id = id, object = "chat.completion.chunk", created = created, model = model,
+             choices = [(index = 0, delta = (tool_calls = result.tool_calls,),
+                         finish_reason = nothing)]))
+    end
     sse((id = id, object = "chat.completion.chunk", created = created, model = model,
          choices = [(index = 0, delta = (;),
-                     finish_reason = result.finish_reason == "length" ? "length" : "stop")]))
+                     finish_reason = !isempty(result.tool_calls) ? "tool_calls" :
+                                     (result.finish_reason == "length" ? "length" : "stop"))]))
     stream_write(http, "data: [DONE]\n\n")
     finish_stream(http)
     return nothing
@@ -378,7 +631,8 @@ function handle_openai_completions(http, host::ModelHost, obj)
         result = try
             lock(host.lock) do
                 engine = host_engine!(host, model)
-                result = generate_text(engine, prompt; generation_kwargs(opts)...)
+                result = generate_text(engine, prompt; generation_kwargs(opts)...,
+                                       should_stop = () -> !isopen(http))
                 touch!(host)
                 result
             end
@@ -399,8 +653,9 @@ function handle_openai_completions(http, host::ModelHost, obj)
     result = try
         lock(host.lock) do
             engine = host_engine!(host, model)
-            result = generate_text(engine, prompt; generation_kwargs(opts)..., on_token = piece -> begin
-                stream_write(http, "data: " * JSON3.write((
+            result = generate_text(engine, prompt; generation_kwargs(opts)...,
+                                    should_stop = () -> !isopen(http), on_token = piece -> begin
+                stream_write(http, "data: " * JSON.json((
                     id = id, object = "text_completion", created = created, model = model,
                     choices = [(index = 0, text = piece, finish_reason = nothing)],
                 )) * "\n\n")
@@ -409,12 +664,12 @@ function handle_openai_completions(http, host::ModelHost, obj)
             result
         end
     catch err
-        stream_write(http, "data: " * JSON3.write((error = (message = sprint(showerror, err),),)) * "\n\n")
+        stream_write(http, "data: " * JSON.json((error = (message = sprint(showerror, err),),)) * "\n\n")
         stream_write(http, "data: [DONE]\n\n")
         finish_stream(http)
         return nothing
     end
-    stream_write(http, "data: " * JSON3.write((
+    stream_write(http, "data: " * JSON.json((
         id = id, object = "text_completion", created = created, model = model,
         choices = [(index = 0, text = "",
                     finish_reason = result.finish_reason == "length" ? "length" : "stop")],
@@ -489,7 +744,60 @@ function handle_request(http, host::ModelHost; verbose::Bool = false,
             end
             return send_json(http, 200, (models = models,
                                          loading = host.loading[],
-                                         loading_model = host.loading_name[]))
+                                         loading_model = host.loading_name[],
+                                         slots = kv_cache_slots()))
+        elseif method == "GET" && path == "/api/model/slots"
+            obj = try
+                json_body(body)
+            catch
+                Dict{String,Any}()
+            end
+            name = as_string(json_get(obj, :model, ""))
+            return send_json(http, 200, (slots = kv_cache_slots(; name = name),))
+        elseif method == "POST" && path == "/api/model/load"
+            obj = json_body(body)
+            name = as_string(json_get(obj, :model, json_get(obj, :name, "")))
+            isempty(name) && return send_error(http, 400, "model is required")
+            info = try
+                preload_model!(host, name)
+            catch err
+                return send_error(http, error_status(err), sprint(showerror, err))
+            end
+            info === nothing && return send_error(http, 404, "model '$(name)' not found")
+            return send_json(http, 200, (success = true, model = name, loaded = info))
+        elseif method == "POST" && path == "/api/model/unload"
+            obj = try
+                json_body(body)
+            catch
+                Dict{String,Any}()
+            end
+            save = as_bool(json_get(obj, :save, true))
+            unloaded = try
+                unload_model!(host; save = save)
+            catch err
+                return send_error(http, 500, sprint(showerror, err))
+            end
+            return send_json(http, 200, (success = true, unloaded = unloaded,
+                                         loaded = loaded_model_info(host; blocking = false)))
+        elseif method == "GET" && path == "/api/gpu"
+            return send_json(http, 200, _gpu_status(host))
+        elseif method == "POST" && path == "/api/model/gpu-lease"
+            obj = json_body(body)
+            return send_json(http, 200, _model_gpu_lease!(host, obj))
+        elseif method == "POST" && path == "/api/model/cache/clear"
+            obj = try
+                json_body(body)
+            catch
+                Dict{String,Any}()
+            end
+            name = as_string(json_get(obj, :model, ""))
+            removed = try
+                clear_kv_cache!(; name = name)
+            catch err
+                return send_error(http, 500, sprint(showerror, err))
+            end
+            return send_json(http, 200, (success = true, removed = removed,
+                                         slots = kv_cache_slots()))
         elseif method == "POST" && path == "/api/show"
             obj = json_body(body)
             name = as_string(json_get(obj, :model, json_get(obj, :name, "")))
@@ -498,10 +806,12 @@ function handle_request(http, host::ModelHost; verbose::Bool = false,
             loaded = loaded_model_info(host; blocking = false)
             effective_ctx = loaded !== nothing && loaded.name == name ? loaded.n_ctx :
                             (host.n_ctx > 0 ? host.n_ctx : 4096)
+            metadata = model_metadata(entry)
             return send_json(http, 200, (
-                modelfile = "FROM $(entry.file)",
-                parameters = "",
-                template = "",
+                modelfile = "",
+                parameters = isempty(metadata.defaults) ? "" :
+                             join(["$k=$v" for (k, v) in sort!(collect(metadata.defaults); by = first)], " "),
+                template = metadata.template,
                 details = ollama_details(entry),
                 model_info = (general = (architecture = entry.family,
                                          parameter_count = entry.parameters),
