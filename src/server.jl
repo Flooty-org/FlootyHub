@@ -327,13 +327,45 @@ function openai_model_list()
     return (object = "list", data = data)
 end
 
+# ── Live generation settings (change at runtime, no restart) ─────────────────
+# Overrides model-defaults for subsequent requests; a request's explicit fields
+# still win. Covers sampler + output + reasoning-effort knobs. Slots/KV runtime
+# ops live at /api/model/slots, /api/model/cache/clear, /api/model/load|unload.
+const LIVE_SETTINGS = Dict{String,Any}()
+const LIVE_SETTINGS_LOCK = ReentrantLock()
+const LIVE_SETTING_KEYS = Set(["temperature", "top_p", "top_k", "min_p",
+    "repeat_penalty", "frequency_penalty", "presence_penalty", "seed",
+    "num_predict", "max_tokens", "max_completion_tokens", "reasoning_effort"])
+
+live_settings() = lock(LIVE_SETTINGS_LOCK) do
+    copy(LIVE_SETTINGS)
+end
+
+function set_live_settings!(d)
+    lock(LIVE_SETTINGS_LOCK) do
+        for (k, v) in d
+            k = String(k)
+            k in LIVE_SETTING_KEYS || continue
+            v === nothing ? delete!(LIVE_SETTINGS, k) : (LIVE_SETTINGS[k] = v)
+        end
+        copy(LIVE_SETTINGS)
+    end
+end
+
+clear_live_settings!() = lock(LIVE_SETTINGS_LOCK) do
+    empty!(LIVE_SETTINGS)
+    copy(LIVE_SETTINGS)
+end
+
 function request_options(obj; openai::Bool = false)
     opts = json_get(obj, :options, nothing)
     source = opts === nothing ? obj : opts
     model_name = String(something(json_get(obj, :model, nothing),
                                   json_get(obj, :name, nothing), ""))
     entry = isempty(model_name) ? nothing : model_entry(model_name)
-    defaults = entry === nothing ? Dict{String,String}() : model_defaults(entry)
+    base = entry === nothing ? Dict{String,String}() : model_defaults(entry)
+    # LIVE settings override the model defaults; request-explicit still wins.
+    defaults = merge(base, live_settings())
     getopt(key, default) = begin
         v = json_get(source, key, nothing)
         v === nothing ? get(defaults, key, default) : v
@@ -881,6 +913,13 @@ function handle_request(http, host::ModelHost; verbose::Bool = false,
         elseif method == "POST" && path == "/api/model/gpu-lease"
             obj = json_body(body)
             return send_json(http, 200, _model_gpu_lease!(host, obj))
+        elseif method == "GET" && path == "/api/model/settings"
+            return send_json(http, 200, (success = true, live = live_settings()))
+        elseif method == "POST" && path == "/api/model/settings"
+            obj = json_body(body)
+            return send_json(http, 200, (success = true, live = set_live_settings!(obj)))
+        elseif method == "POST" && path == "/api/model/settings/reset"
+            return send_json(http, 200, (success = true, live = clear_live_settings!()))
         elseif method == "GET" && path == "/api/model/cache/stats"
             return send_json(http, 200, prefix_cache_stats())
         elseif method == "POST" && path == "/api/model/cache/clear"
