@@ -453,6 +453,7 @@ function run_chat(host::ModelHost, model::AbstractString, messages;
                 end
             catch
             end
+        end
         touch!(host)
         return result
     end
