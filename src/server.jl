@@ -526,6 +526,12 @@ function handle_openai_chat(http, host::ModelHost, obj)
     messages = json_get(obj, :messages, nothing)
     messages === nothing && return send_error(http, 400, "messages is required"; openai = true)
     opts = request_options(obj; openai = true)
+    if opts.max_tokens <= 1
+        return send_error(http, 400,
+            "max_completion_tokens=$(opts.max_tokens) leaves no room for a " *
+            "response; the conversation context is nearly full. Start a new " *
+            "session or compact the conversation."; openai = true)
+    end
     tools = json_get(obj, :tools, nothing)
     streaming = as_bool(json_get(obj, :stream, false))
     created = floor(Int, time())
@@ -604,8 +610,10 @@ function handle_openai_chat(http, host::ModelHost, obj)
         return nothing
     end
     if !isempty(result.tool_calls)
+        calls = [merge(Dict{String,Any}(c), Dict{String,Any}("index" => i - 1))
+                 for (i, c) in enumerate(result.tool_calls)]
         sse((id = id, object = "chat.completion.chunk", created = created, model = model,
-             choices = [(index = 0, delta = (tool_calls = result.tool_calls,),
+             choices = [(index = 0, delta = (tool_calls = calls,),
                          finish_reason = nothing)]))
     end
     sse((id = id, object = "chat.completion.chunk", created = created, model = model,
@@ -623,6 +631,12 @@ function handle_openai_completions(http, host::ModelHost, obj)
     isempty(model) && return send_error(http, 400, "no models installed"; openai = true)
     prompt = as_string(json_get(obj, :prompt, ""))
     opts = request_options(obj; openai = true)
+    if opts.max_tokens <= 1
+        return send_error(http, 400,
+            "max_completion_tokens=$(opts.max_tokens) leaves no room for a " *
+            "response; the conversation context is nearly full. Start a new " *
+            "session or compact the conversation."; openai = true)
+    end
     streaming = as_bool(json_get(obj, :stream, false))
     created = floor(Int, time())
     id = "cmpl-" * string(time_ns())
