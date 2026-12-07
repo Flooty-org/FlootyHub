@@ -336,6 +336,29 @@ const LIVE_SETTINGS_LOCK = ReentrantLock()
 const LIVE_SETTING_KEYS = Set(["temperature", "top_p", "top_k", "min_p",
     "repeat_penalty", "frequency_penalty", "presence_penalty", "seed",
     "num_predict", "max_tokens", "max_completion_tokens", "reasoning_effort"])
+# Engine (load-time) settings. Unlike sampler knobs these only take effect when
+# the model is (re)loaded, so changing one of them triggers a live reload
+# (save KV → free → reload) with the new values layered over model defaults.
+const ENGINE_SETTING_KEYS = Set(["np", "ctx", "ngl", "gpu", "ctk", "ctv", "fa",
+    "batch", "ubatch", "threads", "ot", "ple", "lzm"])
+
+_setting_string(v) = v === nothing ? "" :
+    (v isa AbstractString ? String(v) : (v isa Bool ? (v ? "on" : "off") : string(v)))
+
+"Engine/load-time overrides currently set in LIVE settings (string-valued)."
+function engine_live_settings()::Dict{String,String}
+    lock(LIVE_SETTINGS_LOCK) do
+        out = Dict{String,String}()
+        for (k, v) in LIVE_SETTINGS
+            ks = String(k)
+            ks in ENGINE_SETTING_KEYS && (out[ks] = _setting_string(v))
+        end
+        out
+    end
+end
+
+"Whether `d` contains any key that only takes effect on an engine (re)load."
+engine_settings_changed(d) = any(String(k) in ENGINE_SETTING_KEYS for k in keys(d))
 
 live_settings() = lock(LIVE_SETTINGS_LOCK) do
     copy(LIVE_SETTINGS)
@@ -345,7 +368,7 @@ function set_live_settings!(d)
     lock(LIVE_SETTINGS_LOCK) do
         for (k, v) in d
             k = String(k)
-            k in LIVE_SETTING_KEYS || continue
+            (k in LIVE_SETTING_KEYS || k in ENGINE_SETTING_KEYS) || continue
             v === nothing ? delete!(LIVE_SETTINGS, k) : (LIVE_SETTINGS[k] = v)
         end
         copy(LIVE_SETTINGS)
@@ -930,12 +953,39 @@ function handle_request(http, host::ModelHost; verbose::Bool = false,
             obj = json_body(body)
             return send_json(http, 200, _model_gpu_lease!(host, obj))
         elseif method == "GET" && path == "/api/model/settings"
-            return send_json(http, 200, (success = true, live = live_settings()))
+            return send_json(http, 200, (success = true, live = live_settings(),
+                                         loaded = loaded_model_info(host; blocking = false)))
         elseif method == "POST" && path == "/api/model/settings"
             obj = json_body(body)
-            return send_json(http, 200, (success = true, live = set_live_settings!(obj)))
+            live = set_live_settings!(obj)
+            changed = engine_settings_changed(obj)
+            reloaded = nothing
+            reload_err = nothing
+            if changed
+                try
+                    reloaded = reload_model!(host)
+                catch err
+                    reload_err = sprint(showerror, err)
+                end
+            end
+            return send_json(http, 200, (success = reload_err === nothing,
+                                         live = live, engine_changed = changed,
+                                         reloaded = reloaded, error = reload_err))
         elseif method == "POST" && path == "/api/model/settings/reset"
-            return send_json(http, 200, (success = true, live = clear_live_settings!()))
+            had_engine = engine_settings_changed(live_settings())
+            live = clear_live_settings!()
+            reloaded = nothing
+            reload_err = nothing
+            if had_engine
+                try
+                    reloaded = reload_model!(host)
+                catch err
+                    reload_err = sprint(showerror, err)
+                end
+            end
+            return send_json(http, 200, (success = reload_err === nothing,
+                                         live = live, reloaded = reloaded,
+                                         error = reload_err))
         elseif method == "GET" && path == "/api/model/cache/stats"
             return send_json(http, 200, prefix_cache_stats())
         elseif method == "POST" && path == "/api/model/cache/clear"

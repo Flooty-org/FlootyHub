@@ -55,7 +55,7 @@ function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
     path = model_path(entry)
     path === nothing && error("Model '$(entry.name)' is not installed. Run 'flootyhub pull $(entry.name)'.")
     ensure_backend!()
-    defaults = model_defaults(entry)
+    defaults = merge(model_defaults(entry), engine_live_settings())
     ple = String(get(defaults, "ple", ""))
     overrides = _tensor_override_pairs(get(defaults, "ot", ""))
     lazy_raw = String(get(defaults, "lzm", get(defaults, "lazy", "")))
@@ -829,7 +829,7 @@ function host_engine!(host::ModelHost, name::AbstractString)
             host.engine = nothing
             old === nothing || close_engine!(old)
             try
-                defaults = model_defaults(entry)
+                defaults = merge(model_defaults(entry), engine_live_settings())
                 n_ctx_default = something(tryparse(Int, get(defaults, "ctx", "")), host.n_ctx)
                 n_gpu_default = something(tryparse(Int, get(defaults, "ngl", get(defaults, "gpu", ""))), host.n_gpu_layers)
                 n_threads_default = something(tryparse(Int, get(defaults, "threads", "")), host.n_threads)
@@ -878,6 +878,27 @@ end
 function preload_model!(host::ModelHost, name::AbstractString)
     engine = host_engine!(host, name)
     return loaded_model_info(host)
+end
+
+"""
+    reload_model!(host) -> Union{Nothing,Dict}
+
+Reload the ACTIVE model so engine/load-time settings (`np`, `ctx`, `ctk`, `ctv`,
+`fa`, `ngl`, …) take effect: save the current KV slot, free the model, then load
+it again with the current LIVE engine settings layered over model defaults. Waits
+for any in-flight generation (which holds `host.lock`) to finish. Returns the new
+loaded info, or `nothing` when no model is loaded.
+"""
+function reload_model!(host::ModelHost)
+    lock(host.lock) do
+        engine = host.engine
+        engine === nothing && return nothing
+        name = engine.name
+        host.engine = nothing
+        close_engine!(engine)          # locks engine.lock, saves KV, frees
+        host_engine!(host, name)       # reload with merged LIVE engine settings
+        return loaded_model_info(host)
+    end
 end
 
 function unload_idle!(host::ModelHost, timeout::Real)
