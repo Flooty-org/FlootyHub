@@ -2,7 +2,7 @@ const USAGE = """
 FlootyHub - an Ollama-style local model hub built on Julia artifacts
 
 Usage:
-  flootyhub pull <name> [--quant Q4_K_M] [--name NAME] [--force]
+  flootyhub pull <name> [--quant Q4_K_M] [--name NAME] [--revision REV] [--force]
   flootyhub list [--role ROLE] [--all] [--json]
   flootyhub show <name> [--json]
   flootyhub role <name> [ROLE...]
@@ -10,14 +10,17 @@ Usage:
   flootyhub rm <name>
   flootyhub run <name> [--ctx N] [--gpu N] [--system TEXT] [--temp T] [prompt...]
   flootyhub serve [--host HOST] [--port PORT] [--model NAME] [--ctx N] [--gpu N] [--threads N]
-                  [--idle-unload SECONDS] [--api-key KEY] [--parent-pid PID]
+                  [--idle-unload SECONDS] [--no-kv-cache] [--api-key KEY] [--parent-pid PID]
                   [--named-port NAME] [--no-named-port] [--verbose]
   flootyhub ps [--port PORT] [--json]
   flootyhub stop [--port PORT]
   flootyhub restart [--host HOST] [--port PORT] [--model NAME] [serve options...]
   flootyhub remap [--name NAME] [--port PORT] [--pid PID]
   flootyhub resolve <name-or-repo[:quant]>
-  flootyhub import <model.gguf> [--name NAME]
+  flootyhub import <model.gguf|DIR> [--name NAME] [--mmproj FILE] [--draft FILE]
+                           [--template FILE] [--repo REPO] [--revision REV]
+  flootyhub scan DIR [--recursive] [--dry-run]
+  flootyhub verify NAME | --all
   flootyhub aliases
   flootyhub gc
   flootyhub version
@@ -109,10 +112,11 @@ end
 function cmd_pull(args)
     quant = something(take_opt!(args, "--quant", "-q"), "")
     name = something(take_opt!(args, "--name", "-n"), "")
+    revision = something(take_opt!(args, "--revision"), "")
     force = take_flag!(args, "--force", "-f")
-    length(args) == 1 || (println(stderr, "usage: flootyhub pull <name> [--quant Q4_K_M]"); return 1)
-    entry = pull_model(args[1]; quant = quant, name = name, force = force,
-                       progress = print_progress)
+    length(args) == 1 || (println(stderr, "usage: flootyhub pull <name> [--quant Q4_K_M] [--revision REV]"); return 1)
+    entry = pull_model(args[1]; quant = quant, name = name, revision = revision,
+                       force = force, progress = print_progress)
     println("$(entry.name)  $(entry.quant)  $(human_bytes(entry.size))")
     return 0
 end
@@ -128,7 +132,7 @@ function cmd_list(args)
     if as_json
         records = [model_record(e; installed = model_available(e),
                                 path = something(model_path(e), "")) for e in entries]
-        println(JSON3.write((models = records,)))
+        println(JSON.json((models = records,)))
     else
         print_model_table(entries; show_missing = all)
     end
@@ -164,11 +168,13 @@ function cmd_show(args)
     path = something(model_path(entry), "")
     record = model_record(entry; installed = installed, path = path)
     if as_json
-        println(JSON3.write(record))
+        println(JSON.json(record))
     else
-        for key in (:name, :repo, :file, :quant, :size, :sha256, :tree,
-                    :family, :parameters, :created_at, :source, :path, :installed)
-            println(rpad(string(key), 12), " ", getproperty(record, key))
+        for key in (:name, :repo, :revision, :file, :quant, :size, :sha256, :tree,
+                    :artifact_file, :metadata_file, :mmproj_file, :draft_file,
+                    :template_file, :family, :parameters, :system, :created_at,
+                    :source, :path, :installed)
+            println(rpad(string(key), 14), " ", getproperty(record, key))
         end
     end
     return 0
@@ -275,6 +281,7 @@ function cmd_serve(args)
     threads = cli_int(something(take_opt!(args, "--threads"), "4"), "--threads")
     idle_timeout = cli_float(something(take_opt!(args, "--idle-unload"), "0"), "--idle-unload")
     idle_timeout < 0 && (println(stderr, "invalid --idle-unload: $(idle_timeout)"); return 1)
+    cache_enabled = !take_flag!(args, "--no-kv-cache")
     api_key = strip(something(take_opt!(args, "--api-key"), ""))
     parent_pid = cli_int(something(take_opt!(args, "--parent-pid"), "0"), "--parent-pid")
     parent_pid < 0 && (println(stderr, "invalid --parent-pid: $(parent_pid)"); return 1)
@@ -310,7 +317,8 @@ function cmd_serve(args)
             return 1
         end
     end
-    mh = ModelHost(; n_ctx = ctx, n_gpu_layers = gpu, n_threads = threads)
+    mh = ModelHost(; n_ctx = ctx, n_gpu_layers = gpu, n_threads = threads,
+                   cache_enabled = cache_enabled)
     if !isempty(model) && isfile(model)
         imported = import_model!(model; progress = print_progress)
         model = imported.name
@@ -334,7 +342,7 @@ end
 function hub_instance_models(url::AbstractString)
     root = replace(String(url), r"/v1/?$" => "")
     resp = HTTP.get(root * "/api/ps"; readtimeout = 10)
-    obj = JSON3.read(String(resp.body))
+    obj = JSON.parse(String(resp.body); dicttype = Dict{String,Any})
     return json_get(obj, :models, [])
 end
 
@@ -376,7 +384,7 @@ function cmd_ps(args)
     end
 
     if as_json
-        println(JSON3.write((instances = rows,)))
+        println(JSON.json((instances = rows,)))
         return 0
     end
     for row in rows
@@ -455,14 +463,16 @@ function cmd_remap(args)
 end
 
 function cmd_resolve(args)
-    length(args) == 1 || (println(stderr, "usage: flootyhub resolve <name-or-repo[:quant]"); return 1)
+    revision = something(take_opt!(args, "--revision"), "")
+    length(args) == 1 || (println(stderr, "usage: flootyhub resolve <name-or-repo[:quant]> [--revision REV]"); return 1)
     repo, tag = split_model_spec(args[1])
-    files = hf_files(repo)
+    files = hf_files(repo; revision = revision)
     requested = isempty(tag) ? "" : tag
     file = select_hf_file(files, requested)
     file === nothing && (println(stderr, "no GGUF file found for $(repo)"); return 1)
     quant = quant_from_filename(basename(file.filename))
     println("repo:  ", repo)
+    println("revision: ", isempty(revision) ? "main" : revision)
     println("file:  ", file.filename)
     println("quant: ", quant)
     println("size:  ", human_bytes(file.size))
@@ -471,8 +481,16 @@ end
 
 function cmd_import(args)
     name = something(take_opt!(args, "--name", "-n"), "")
-    length(args) == 1 || (println(stderr, "usage: flootyhub import <model.gguf> [--name NAME]"); return 1)
-    entry = import_model!(args[1]; name = name, progress = print_progress)
+    mmproj = something(take_opt!(args, "--mmproj"), "")
+    draft = something(take_opt!(args, "--draft"), "")
+    template = something(take_opt!(args, "--template"), "")
+    repo = something(take_opt!(args, "--repo"), "")
+    revision = something(take_opt!(args, "--revision"), "")
+    length(args) == 1 ||
+        (println(stderr, "usage: flootyhub import <model.gguf|DIR> [--name NAME] [--mmproj FILE] [--draft FILE] [--template FILE] [--repo REPO] [--revision REV]"); return 1)
+    entry = import_model!(args[1]; name = name, progress = print_progress,
+                          mmproj = mmproj, draft = draft, template = template,
+                          repo = repo, revision = revision)
     println("$(entry.name)  $(entry.quant)  $(human_bytes(entry.size))")
     return 0
 end
@@ -484,6 +502,38 @@ function cmd_aliases(args)
         println(rpad(name, 20), " -> ", aliases[name])
     end
     return 0
+end
+
+function cmd_scan(args)
+    recursive = take_flag!(args, "--recursive", "-r")
+    dry_run = take_flag!(args, "--dry-run")
+    isempty(args) || length(args) == 1 ||
+        (println(stderr, "usage: flootyhub scan DIR [--recursive] [--dry-run]"); return 1)
+    isempty(args) && (println(stderr, "usage: flootyhub scan DIR [--recursive] [--dry-run]"); return 1)
+    result = scan_models!(args[1]; recursive = recursive, dry_run = dry_run,
+                          progress = print_progress)
+    println("imported=$(result.imported) skipped=$(result.skipped) failed=$(result.failed)")
+    return result.failed == 0 ? 0 : 1
+end
+
+function cmd_verify(args)
+    all = take_flag!(args, "--all", "-a")
+    isempty(args) || length(args) == 1 ||
+        (println(stderr, "usage: flootyhub verify NAME | --all"); return 1)
+    entries = all ? installed_models() :
+        begin
+            isempty(args) && (println(stderr, "usage: flootyhub verify NAME | --all"); return 1)
+            entry = model_entry(args[1])
+            entry === nothing && (println(stderr, "model '$(args[1])' not found"); return 1)
+            [entry]
+        end
+    bad = 0
+    for entry in entries
+        status = verify_model!(entry)
+        println("$(entry.name): $(status)")
+        status in (:stale, :missing) && (bad += 1)
+    end
+    return bad == 0 ? 0 : 1
 end
 
 function cmd_gc(args)
@@ -541,6 +591,10 @@ function _run_cli(args::Vector{String})
         return cmd_resolve(rest)
     elseif command == "import"
         return cmd_import(rest)
+    elseif command == "scan"
+        return cmd_scan(rest)
+    elseif command == "verify"
+        return cmd_verify(rest)
     elseif command == "aliases"
         return cmd_aliases(rest)
     elseif command == "gc"

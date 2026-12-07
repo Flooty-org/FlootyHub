@@ -10,6 +10,7 @@ function hub_paths()
         artifacts = joinpath(home, "Artifacts.toml"),
         blobs = joinpath(home, "blobs", "sha256"),
         models = joinpath(home, "models"),
+        cache = joinpath(home, "cache"),
         tmp = joinpath(home, "tmp"),
         logs = joinpath(home, "logs"),
     )
@@ -17,7 +18,7 @@ end
 
 function ensure_hub!()
     p = hub_paths()
-    for d in (p.home, p.blobs, p.tmp, p.logs, p.models, p.registry)
+    for d in (p.home, p.blobs, p.tmp, p.logs, p.models, p.registry, p.cache)
         isdir(d) || mkpath(d)
     end
     return p
@@ -74,23 +75,12 @@ end
 
 function json_body(body::AbstractString)
     isempty(strip(body)) && return Dict{String,Any}()
-    return JSON3.read(body)
+    return JSON.parse(body; dicttype = Dict{String,Any})
 end
 
-function json_get(obj::JSON3.Object, key, default = nothing)
-    return json_get(obj, Symbol(key), default)
-end
-
-function json_get(obj::JSON3.Object, key::Symbol, default = nothing)
-    haskey(obj, key) && return obj[key]
-    skey = String(key)
-    haskey(obj, skey) && return obj[skey]
-    return default
-end
-
-json_get(obj, key, default = nothing) = json_get(obj, Symbol(key), default)
-json_get(obj, key::Symbol, default = nothing) = try
-    haskey(obj, key) ? obj[key] : (haskey(obj, String(key)) ? obj[String(key)] : default)
+json_get(obj, key, default = nothing) = json_get(obj, String(key), default)
+json_get(obj, key::AbstractString, default = nothing) = try
+    get(obj, String(key), default)
 catch
     default
 end
@@ -105,7 +95,7 @@ function as_string(x::Symbol, default::AbstractString = "")
     return String(x)
 end
 function as_string(x, default::AbstractString = "")
-    return String(x)
+    return string(x)
 end
 
 function as_int(::Nothing, default::Int = 0)
@@ -131,10 +121,20 @@ function as_bool(x, default::Bool = false)
     return Bool(x)
 end
 
+function _append_stops!(x, out::Vector{String})
+    if x isa AbstractString
+        value = String(x)
+        isempty(value) || push!(out, value)
+    elseif x isa AbstractVector
+        for item in x
+            _append_stops!(item, out)
+        end
+    end
+    return out
+end
+
 function as_stops(x)
-    x === nothing && return String[]
-    x isa AbstractString && return [String(x)]
-    return String[String(s) for s in x]
+    return _append_stops!(x, String[])
 end
 
 function strip_provider_prefix(name::AbstractString)

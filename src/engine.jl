@@ -71,8 +71,13 @@ function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
         error("model '$(entry.name)' is a dflash/dspark/dspine draft artifact; it must be paired with its target model, not run standalone")
     train = Int(model.n_ctx_train)
     train > 0 || (train = 4096)
-    budget = n_ctx > 0 ? n_ctx : min(4096, max(512, train))
-    budget = max(1, min(budget, train))
+    # Run at the model's own configured context (model.toml `ctx`), not a tiny
+    # hardcoded default — capped to a memory-safe ceiling on small boxes.
+    configured = tryparse(Int, get(defaults, "ctx", ""))
+    auto = configured !== nothing ? configured : max(4096, train)
+    ceiling = something(tryparse(Int, get(ENV, "FLOOTY_HUB_MAX_CTX", "")), 32768)
+    budget = n_ctx > 0 ? n_ctx : auto
+    budget = max(1, min(budget, train, ceiling))
     n_batch = something(tryparse(Int, get(defaults, "batch", "")), 512)
     n_ubatch = something(tryparse(Int, get(defaults, "ubatch", "")), 0)
     n_parallel = something(tryparse(Int, get(defaults, "np", "")), 1)
@@ -480,7 +485,7 @@ function _render_prompt(::Val, engine::Engine, entries::Vector{ChatEntry},
     end
 end
 
-const PREFIX_KV_ENABLED = Ref(get(ENV, "FLOOTY_PREFIX_KV", "1") in ("1", "true", "yes"))
+const PREFIX_KV_ENABLED = Ref(get(ENV, "FLOOTY_PREFIX_KV", "0") in ("1", "true", "yes"))
 const _PREFIX_LOCK = ReentrantLock()
 # One live KV prefix per context (sequence 0), keyed by ctx pointer.
 const _PREFIX_TOKENS = Dict{UInt,Vector{Int32}}()

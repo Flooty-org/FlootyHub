@@ -97,7 +97,7 @@ end
 function running_hub_pid(port::Integer; timeout::Real = 5)
     try
         resp = HTTP.get("http://127.0.0.1:$(Int(port))/health"; readtimeout = timeout)
-        obj = JSON3.read(String(resp.body))
+        obj = JSON.parse(String(resp.body); dicttype = Dict{String,Any})
         as_string(json_get(obj, :status, "")) == "ok" || return 0
         return as_int(json_get(obj, :pid, 0))
     catch

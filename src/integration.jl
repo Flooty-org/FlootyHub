@@ -88,10 +88,17 @@ function ensure_flootyhub_server!()
     end
     if _FLOOTYHUB_SERVER_PROCESS[] === nothing
         bin = _flootyhub_binary()
-        shell_cmd = "$(bin) serve --host 127.0.0.1 --port $(default_port()) --ctx 8192 --gpu 99 --threads 4 > /tmp/flootyhub-launch.log 2>&1 </dev/null &"
+        paths = ensure_hub!()
+        log_path = joinpath(paths.logs, "flootyhub-launch.log")
+        cmd = `$bin serve --host 127.0.0.1 --port $(default_port()) --ctx 8192 --gpu 99 --threads 4`
         try
-            _FLOOTYHUB_SERVER_PROCESS[] =
-                run(`/bin/sh -c $(shell_cmd)`; wait = false)
+            log = open(log_path, "w")
+            try
+                _FLOOTYHUB_SERVER_PROCESS[] =
+                    run(pipeline(cmd, stdout = log, stderr = log); wait = false)
+            finally
+                close(log)
+            end
         catch err
             @debug "FlootyHub server launch failed" exception = err
             return false
@@ -188,7 +195,7 @@ function loaded_model_names()
     url = hub_api_url("/api/ps")
     try
         resp = HTTP.get(url; readtimeout = 5)
-        obj = JSON3.read(String(resp.body))
+        obj = JSON.parse(String(resp.body); dicttype = Dict{String,Any})
         models = json_get(obj, :models, [])
         return [String(as_string(json_get(m, :name, ""))) for m in models]
     catch
@@ -200,7 +207,7 @@ function hub_loading_status()
     url = hub_api_url("/api/ps")
     try
         resp = HTTP.get(url; readtimeout = 5)
-        obj = JSON3.read(String(resp.body))
+        obj = JSON.parse(String(resp.body); dicttype = Dict{String,Any})
         return (loading = as_bool(json_get(obj, :loading, false)),
                 model = String(as_string(json_get(obj, :loading_model, ""))))
     catch

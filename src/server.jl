@@ -438,6 +438,21 @@ function run_chat(host::ModelHost, model::AbstractString, messages;
                                thinking_prefill = thinking_prefill,
                                parse_tool_calls = tools !== nothing,
                                should_stop = should_stop)
+        if get(ENV, "FLOOTY_DUMP_PROMPT", "0") == "1"
+        try
+                open("/tmp/flooty-dump.txt", "w") do io
+                    println(io, "=== PROMPT (", length(prompt), " chars, n_ctx=", engine.n_ctx, ") ===")
+                    println(io, prompt)
+                    println(io, "=== TEXT ===")
+                    println(io, result.text)
+                    println(io, "=== THINKING ===")
+                    println(io, result.thinking)
+                    println(io, "=== FINISH ===")
+                    println(io, result.finish_reason)
+                    println(io, "=== TOOL_CALLS ===", length(result.tool_calls))
+                end
+            catch
+            end
         touch!(host)
         return result
     end

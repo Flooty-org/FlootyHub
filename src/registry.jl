@@ -9,8 +9,16 @@ Base.@kwdef mutable struct ModelEntry
     sha256::String = ""
     tree::String = ""
     artifact_file::String = "model.gguf"
+    metadata_file::String = ""
+    mmproj_file::String = ""
+    draft_file::String = ""
+    template_file::String = ""
+    system::String = ""
+    model_defaults::Dict{String,String} = Dict{String,String}()
+    capabilities::Vector{String} = String[]
     family::String = "unknown"
     parameters::String = ""
+    revision::String = ""
     created_at::String = ""
     source::String = ""
     # Model roles are user data, not inferred from vendor names. `decision`
@@ -19,14 +27,17 @@ Base.@kwdef mutable struct ModelEntry
     roles::Vector{String} = String[]
 end
 
-StructTypes.StructType(::Type{ModelEntry}) = StructTypes.Mutable()
+# Registry JSON written before the artifact/metadata fields existed does not
+# contain the newer keys. Fill them with the same defaults as the struct.
+function StructUtils.fielddefaults(::StructUtils.StructStyle, ::Type{ModelEntry})
+    default = ModelEntry()
+    return NamedTuple(k => getfield(default, k) for k in fieldnames(ModelEntry))
+end
 
 Base.@kwdef mutable struct ModelRegistry <: AbstractPersistable
     id::String = "models"
     models::Vector{ModelEntry} = ModelEntry[]
 end
-
-StructTypes.StructType(::Type{ModelRegistry}) = StructTypes.Mutable()
 
 registry_backend() = JSONBackend(hub_paths().registry)
 
@@ -60,6 +71,8 @@ function model_entry(name::AbstractString)
 end
 
 function register_model!(entry::ModelEntry)
+    (is_draft_model_name(entry.name) || is_draft_model_name(entry.file)) &&
+        error("model '$(entry.name)' is a dflash/dspark/dspine draft artifact; it must be paired with its target model, not registered standalone")
     lock(REGISTRY_LOCK) do
         registry = load_registry()
         idx = findfirst(e -> e.name == entry.name, registry.models)
@@ -84,15 +97,35 @@ function unregister_model!(name::AbstractString)
     end
 end
 
-function artifact_path_for(tree::AbstractString)
+function artifact_hash_from_tree(tree::AbstractString)
     isempty(tree) && return nothing
-    hash = try
-        Base.SHA1(hex2bytes(tree))
+    try
+        return Base.SHA1(hex2bytes(tree))
     catch
         return nothing
     end
+end
+
+function artifact_path_for(tree::AbstractString)
+    hash = artifact_hash_from_tree(tree)
+    hash === nothing && return nothing
     dir = Pkg.Artifacts.artifact_path(hash)
     return isdir(dir) ? dir : nothing
+end
+
+function artifact_binding_name(name::AbstractString)
+    return "flooty-" * slugify(name)
+end
+
+function unbind_model_artifact!(name::AbstractString)
+    paths = ensure_hub!()
+    isfile(paths.artifacts) || return false
+    try
+        Pkg.Artifacts.unbind_artifact!(paths.artifacts, artifact_binding_name(name))
+        return true
+    catch
+        return false
+    end
 end
 
 function model_storage_dir(name::AbstractString)
@@ -102,25 +135,52 @@ function model_storage_dir(name::AbstractString)
     return joinpath(hub_paths().models, safe)
 end
 
+"""
+    model_bundle_dir(entry) :: Union{String,Nothing}
+
+Return the Julia artifact directory for an artifact-backed model. This is the
+model bundle: it contains `model.gguf`, an optional `mmproj.gguf`/`draft.gguf`,
+and a `Modelfile`.
+"""
+function model_bundle_dir(entry::ModelEntry)
+    return artifact_path_for(entry.tree)
+end
+
 function model_path(entry::ModelEntry)
-    # Prefer the new file-based storage (immune to Pkg.gc()).
+    # Prefer the content-addressed artifact bundle.
+    artdir = model_bundle_dir(entry)
+    if artdir !== nothing
+        path = joinpath(artdir, entry.artifact_file)
+        isfile(path) && return path
+    end
+    # Backward compat: legacy file-based storage.
     dir = model_storage_dir(entry.name)
     path = joinpath(dir, entry.artifact_file)
     isfile(path) && return path
-    # Backward compat: old entries stored as Julia artifacts.
-    isempty(entry.tree) && return nothing
-    hash = try
-        Base.SHA1(hex2bytes(entry.tree))
-    catch
-        return nothing
+    if artdir !== nothing
+        fallback = joinpath(artdir, "model.gguf")
+        isfile(fallback) && return fallback
     end
-    artdir = Pkg.Artifacts.artifact_path(hash)
-    isdir(artdir) || return nothing
-    path = joinpath(artdir, entry.artifact_file)
+    return nothing
+end
+
+"""
+    model_bundle_file(entry, filename) :: Union{String,Nothing}
+
+Resolve a file inside an artifact-backed model bundle (`mmproj.gguf`,
+`draft.gguf`, `template.txt`, `Modelfile`, ...).
+"""
+function model_bundle_file(entry::ModelEntry, filename::AbstractString)
+    isempty(filename) && return nothing
+    artdir = model_bundle_dir(entry)
+    artdir === nothing && return nothing
+    path = joinpath(artdir, String(filename))
     return isfile(path) ? path : nothing
 end
 
 function model_available(entry::ModelEntry)
+    is_draft_model_name(entry.name) && return false
+    is_draft_model_name(entry.file) && return false
     return model_path(entry) !== nothing
 end
 
