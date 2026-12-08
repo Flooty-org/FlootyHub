@@ -679,6 +679,84 @@ function handle_ollama_generate(http, host::ModelHost, obj)
     return nothing
 end
 
+# ── SystemOne / decision endpoint ────────────────────────────────────────────
+# llama.cpp can't emit true SystemOne probabilities, so we ask the engine for a
+# structured JSON answer and fill the contract (noul/score/choice). This lets
+# decision-class models work through FlootyHub (and therefore over P2P) as well
+# as against native Ollama decision models.
+function _systemone_num(x, d::Float64 = 0.0)::Float64
+    x isa Number && return Float64(x)
+    x === true && return 1.0
+    x === false && return 0.0
+    x isa AbstractString && return something(tryparse(Float64, strip(x)), d)
+    return d
+end
+
+function handle_systemone(http, host::ModelHost, obj)
+    model = as_string(json_get(obj, :model, ""))
+    isempty(model) && (model = default_model_name_choice(host))
+    isempty(model) && return send_error(http, 400, "no models installed")
+    state = json_get(obj, :state, nothing)
+    questions = json_get(obj, :questions, nothing)
+    questions isa AbstractDict ||
+        return send_error(http, 400, "questions (object) is required")
+    qbuf = IOBuffer()
+    for (name, q) in questions
+        t = as_string(json_get(q, :type, "noul"), "noul")
+        instr = json_get(q, :instructions, "")
+        crit = json_get(q, :criteria, nothing)
+        println(qbuf, "- ", String(name), " [", t, "]: ",
+                instr isa AbstractString ? instr : JSON.json(instr))
+        crit === nothing || println(qbuf, "  criteria: ", JSON.json(crit))
+    end
+    state_str = state isa AbstractString ? String(state) : JSON.json(state)
+    sys = "You are a decision model for a terminal agent. Answer EVERY question " *
+          "about STATE. Reply with ONLY a JSON object {\"answers\": {<name>: <answer>}} " *
+          "where noul answers are {\"noul\": <prob 0..1 of TRUE>}, score answers are " *
+          "{\"score\": <0..1>}, and choice answers are {\"choice\": <option name>}."
+    messages = [Dict("role" => "system", "content" => sys),
+                Dict("role" => "user",
+                     "content" => "STATE:\n" * state_str * "\n\nQUESTIONS:\n" *
+                                  String(take!(qbuf)))]
+    opts = request_options(Dict{String,Any}("model" => model, "temperature" => 0.0))
+    result = try
+        run_chat(host, model, messages; opts = opts,
+                 should_stop = () -> !isopen(http))
+    catch err
+        return send_error(http, error_status(err), sprint(showerror, err))
+    end
+    parsed = try
+        m = match(r"\{.*\}s", String(result.text))
+        m === nothing ? nothing : JSON.parse(m.match; dicttype = Dict{String,Any})
+    catch
+        nothing
+    end
+    raws = parsed isa AbstractDict ? get(parsed, "answers", nothing) : nothing
+    answers = Dict{String,Any}()
+    for (name, q) in questions
+        t = as_string(json_get(q, :type, "noul"), "noul")
+        r = raws isa AbstractDict ? get(raws, String(name), nothing) : nothing
+        if t == "score"
+            v = r isa AbstractDict ? _systemone_num(get(r, "score", 0.0)) : 0.0
+            answers[String(name)] = Dict{String,Any}("type" => "score",
+                "score" => clamp(v, 0.0, 1.0), "legend" => Dict{String,String}(),
+                "probabilities" => Dict{String,Float64}(), "confidence" => 0.5)
+        elseif t == "choice"
+            c = r isa AbstractDict ? as_string(get(r, "choice", "")) : ""
+            answers[String(name)] = Dict{String,Any}("type" => "choice",
+                "choice" => c, "probabilities" => Dict{String,Float64}(),
+                "confidence" => 0.5)
+        else
+            v = r isa AbstractDict ? _systemone_num(get(r, "noul", 0.0)) : 0.0
+            answers[String(name)] = Dict{String,Any}("type" => "noul",
+                "noul" => clamp(v, 0.0, 1.0))
+        end
+    end
+    return send_json(http, 200, (model = model, answers = answers,
+        usage = (input_tokens = result.prompt_tokens,
+                 output_tokens = result.eval_count)))
+end
+
 function handle_openai_chat(http, host::ModelHost, obj)
     upstream_forward(http, obj; openai = true) && return nothing
     model = as_string(json_get(obj, :model, ""))
@@ -1079,6 +1157,8 @@ function handle_request(http, host::ModelHost; verbose::Bool = false,
             return handle_ollama_generate(http, host, json_body(body))
         elseif method == "GET" && path == "/v1/models"
             return send_json(http, 200, openai_model_list())
+        elseif method == "POST" && (path == "/v1/systemone" || path == "/api/systemone")
+            return handle_systemone(http, host, json_body(body))
         elseif method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")
             return handle_openai_chat(http, host, json_body(body))
         elseif method == "POST" && (path == "/v1/completions" || path == "/completions")
