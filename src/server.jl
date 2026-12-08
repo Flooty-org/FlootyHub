@@ -463,7 +463,9 @@ function run_chat(host::ModelHost, model::AbstractString, messages;
                                should_stop = should_stop)
         if get(ENV, "FLOOTY_DUMP_PROMPT", "0") == "1"
         try
-                open("/tmp/flooty-dump.txt", "w") do io
+                dump_dir = joinpath(homedir(), ".flooty", "log")
+                isdir(dump_dir) || mkpath(dump_dir)
+                open(joinpath(dump_dir, "flooty-dump.txt"), "w") do io
                     println(io, "=== PROMPT (", length(prompt), " chars, n_ctx=", engine.n_ctx, ") ===")
                     println(io, prompt)
                     println(io, "=== TEXT ===")
