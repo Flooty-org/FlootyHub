@@ -341,6 +341,8 @@ const LIVE_SETTING_KEYS = Set(["temperature", "top_p", "top_k", "min_p",
 # (save KV → free → reload) with the new values layered over model defaults.
 const ENGINE_SETTING_KEYS = Set(["np", "ctx", "ngl", "gpu", "ctk", "ctv", "fa",
     "batch", "ubatch", "threads", "ot", "ple", "lzm"])
+# Runtime toggles: no reload needed, applied immediately.
+const RUNTIME_SETTING_KEYS = Set(["prefix_kv"])
 
 _setting_string(v) = v === nothing ? "" :
     (v isa AbstractString ? String(v) : (v isa Bool ? (v ? "on" : "off") : string(v)))
@@ -368,7 +370,11 @@ function set_live_settings!(d)
     lock(LIVE_SETTINGS_LOCK) do
         for (k, v) in d
             k = String(k)
-            (k in LIVE_SETTING_KEYS || k in ENGINE_SETTING_KEYS) || continue
+            (k in LIVE_SETTING_KEYS || k in ENGINE_SETTING_KEYS ||
+             k in RUNTIME_SETTING_KEYS) || continue
+            if k == "prefix_kv" && v !== nothing
+                set_prefix_kv!(as_bool(v))
+            end
             v === nothing ? delete!(LIVE_SETTINGS, k) : (LIVE_SETTINGS[k] = v)
         end
         copy(LIVE_SETTINGS)
@@ -923,7 +929,51 @@ function handle_request(http, host::ModelHost; verbose::Bool = false,
                 Dict{String,Any}()
             end
             name = as_string(json_get(obj, :model, ""))
-            return send_json(http, 200, (slots = kv_cache_slots(; name = name),))
+            return send_json(http, 200, (
+                slots = kv_cache_slots(; name = name),
+                prefix_cache = prefix_cache_stats(),
+                active = loaded_model_info(host; blocking = false),
+            ))
+        elseif method == "POST" && path == "/api/model/slots/restore"
+            obj = json_body(body)
+            key = as_string(json_get(obj, :key, ""))
+            if isempty(key)
+                name = as_string(json_get(obj, :model, ""))
+                isempty(name) &&
+                    return send_error(http, 400, "key or model is required")
+                matches = [s for s in kv_cache_slots(; name = name) if get(s, "ready", false)]
+                isempty(matches) &&
+                    return send_error(http, 404, "no saved KV slot for '$name'")
+                key = String(get(first(matches), "key", ""))
+            end
+            info = lock(host.lock) do
+                engine = host.engine
+                engine === nothing ? nothing : engine
+            end
+            info === nothing &&
+                return send_error(http, 409, "no active model — load one before restoring a KV slot")
+            ok = try
+                lock(info.lock) do
+                    load_kv_cache!(info.ctx, key)
+                end
+            catch err
+                @debug "KV slot restore failed" key exception = err
+                false
+            end
+            ok || return send_error(http, 500, "KV slot '$key' could not be restored")
+            return send_json(http, 200, (success = true, key = key,
+                                         slots = kv_cache_slots()))
+        elseif method == "POST" && path == "/api/model/slots/delete"
+            obj = try
+                json_body(body)
+            catch
+                Dict{String,Any}()
+            end
+            key = as_string(json_get(obj, :key, ""))
+            isempty(key) && return send_error(http, 400, "key is required")
+            removed = delete_kv_slot!(key)
+            return send_json(http, 200, (success = true, removed = removed,
+                                         slots = kv_cache_slots()))
         elseif method == "POST" && path == "/api/model/load"
             obj = json_body(body)
             name = as_string(json_get(obj, :model, json_get(obj, :name, "")))

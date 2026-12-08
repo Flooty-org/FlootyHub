@@ -105,6 +105,25 @@ function remove_kv_cache!(name::AbstractString)
     end
     return removed
 end
+"Delete ONE saved KV slot by its exact key (state + metadata). Returns files removed."
+function delete_kv_slot!(key::AbstractString)::Int
+    k = strip(String(key))
+    isempty(k) && return 0
+    dir = kv_cache_dir()
+    removed = 0
+    for suffix in (".state", ".state.json")
+        path = joinpath(dir, k * suffix)
+        if isfile(path)
+            try
+                rm(path; force = true)
+                removed += 1
+            catch
+            end
+        end
+    end
+    return removed
+end
+
 "Clear saved KV slots. With no name, clears all slots."
 function clear_kv_cache!(; name::AbstractString = "")::Int
     wanted = strip(String(name))

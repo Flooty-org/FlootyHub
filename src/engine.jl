@@ -485,7 +485,13 @@ function _render_prompt(::Val, engine::Engine, entries::Vector{ChatEntry},
     end
 end
 
-const PREFIX_KV_ENABLED = Ref(get(ENV, "FLOOTY_PREFIX_KV", "0") in ("1", "true", "yes"))
+const PREFIX_KV_ENABLED = Ref(get(ENV, "FLOOTY_PREFIX_KV", "1") in ("1", "true", "yes"))
+
+"Enable/disable prompt-prefix KV reuse at runtime (no model reload)."
+function set_prefix_kv!(on::Bool)
+    PREFIX_KV_ENABLED[] = Bool(on)
+    return PREFIX_KV_ENABLED[]
+end
 const _PREFIX_LOCK = ReentrantLock()
 # One live KV prefix per context (sequence 0), keyed by ctx pointer.
 const _PREFIX_TOKENS = Dict{UInt,Vector{Int32}}()
