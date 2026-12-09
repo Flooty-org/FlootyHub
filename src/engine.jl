@@ -866,12 +866,13 @@ function _evict_engine!(host::ModelHost)
     return true
 end
 
-function _ensure_engine_budget!(host::ModelHost)
+function _ensure_engine_budget!(host::ModelHost; need_gb::Float64 = 0.0)
     max_models = something(tryparse(Int, get(ENV, "FLOOTY_PARALLEL_MAX_MODELS", "3")), 3)
     min_free = something(tryparse(Float64, get(ENV, "FLOOTY_PARALLEL_MIN_FREE_GB", "6")), 6.0)
+    required = need_gb + min_free
     while !isempty(host.engines)
         free = _free_memory_gb()
-        (length(host.engines) >= max_models || free < min_free) || break
+        (length(host.engines) >= max_models || free < required) || break
         _evict_engine!(host)
     end
     return nothing
@@ -903,7 +904,8 @@ function host_engine!(host::ModelHost, name::AbstractString)
                 touch!(host)
                 return e
             end
-            _ensure_engine_budget!(host)
+            need_gb = entry.size > 0 ? entry.size / 1024^3 : 0.0
+            _ensure_engine_budget!(host; need_gb = need_gb)
             defaults = merge(model_defaults(entry), engine_live_settings())
             n_ctx_default = something(tryparse(Int, get(defaults, "ctx", "")), host.n_ctx)
             n_gpu_default = something(tryparse(Int, get(defaults, "ngl", get(defaults, "gpu", ""))), host.n_gpu_layers)
