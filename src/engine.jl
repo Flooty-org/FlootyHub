@@ -76,7 +76,8 @@ function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
     # hardcoded default — capped to a memory-safe ceiling on small boxes.
     configured = tryparse(Int, get(defaults, "ctx", ""))
     auto = configured !== nothing ? configured : max(4096, train)
-    ceiling = something(tryparse(Int, get(ENV, "FLOOTY_HUB_MAX_CTX", "")), 32768)
+    ceiling = something(tryparse(Int, get(ENV, "FLOOTY_HUB_MAX_CTX", "")),
+                        tryparse(Int, get(ENV, "OLLAMA_CONTEXT_LENGTH", "")), 32768)
     budget = n_ctx > 0 ? n_ctx : auto
     budget = max(1, min(budget, train, ceiling))
     n_batch = something(tryparse(Int, get(defaults, "batch", "")), 512)
