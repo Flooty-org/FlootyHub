@@ -94,7 +94,10 @@ function acquire_slot!(manager::SlotManager=SLOT_MANAGER, client_id=nothing)
         slot = get(manager.clients, id, nothing)
         if slot === nothing
             n = manager.max_sequences[]
-            slot = ClientSlot(id, 1 + (hash(id) % n), false, 0, time())
+            used = Set{Int}(s.seq_id for s in values(manager.clients))
+            free = findfirst(i -> !(i in used), 1:n)
+            seq = free === nothing ? 1 + (hash(id) % n) : free
+            slot = ClientSlot(id, seq, false, 0, time())
             manager.clients[id] = slot
         end
         push!(manager.queue, id)
