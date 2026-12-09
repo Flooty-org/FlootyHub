@@ -1,6 +1,6 @@
 const CORS_HEADERS = [
     "Access-Control-Allow-Origin" => "*",
-    "Access-Control-Allow-Headers" => "Content-Type, Authorization",
+    "Access-Control-Allow-Headers" => "Content-Type, Authorization, X-Flooty-Client-Id",
     "Access-Control-Allow-Methods" => "GET, POST, OPTIONS",
 ]
 
@@ -443,10 +443,28 @@ function generation_kwargs(opts)
     )
 end
 
+"""
+    _request_client_id(http, obj) -> Union{String,Nothing}
+
+Prefer the explicit Flooty client header, then OpenAI's standard `user` field.
+"""
+function _request_client_id(http, obj)
+    header = try
+        HTTP.header(http.message, "X-Flooty-Client-Id", "")
+    catch
+        ""
+    end
+    user = json_get(obj, :user, nothing)
+    id = isempty(header) ? (user === nothing ? "" : as_string(user)) : header
+    return isempty(id) ? nothing : String(id)
+end
+
 function run_chat(host::ModelHost, model::AbstractString, messages;
                   on_token = nothing, on_thinking = nothing, tools = nothing,
-                  should_stop = nothing,
+                  should_stop = nothing, client_id = nothing,
                   opts = request_options((;)))
+    slot = acquire_slot!(SLOT_MANAGER, client_id)
+    try
     lock(host.lock) do
         engine = host_engine!(host, model)
         prompt = chat_prompt(engine, messages; reasoning_effort = opts.reasoning_effort,
@@ -461,7 +479,7 @@ function run_chat(host::ModelHost, model::AbstractString, messages;
             cs = c isa AbstractString ? String(c) : JSON.json(c)
             print(recs, r, '\x1f', cs, '\x1e')
         end
-        result = generate_text(engine, prompt; generation_kwargs(opts)...,
+        result = generate_text(engine, prompt; slot..., generation_kwargs(opts)...,
                                chat_records = String(take!(recs)),
                                on_token = on_token, on_thinking = on_thinking,
                                thinking_prefill = thinking_prefill,
@@ -487,6 +505,9 @@ function run_chat(host::ModelHost, model::AbstractString, messages;
         end
         touch!(host)
         return result
+    end
+    finally
+        release_slot!(SLOT_MANAGER, slot)
     end
 end
 
@@ -540,6 +561,7 @@ function handle_ollama_chat(http, host::ModelHost, obj)
     if !streaming
         result = try
             run_chat(host, model, collect(messages); opts = opts, tools = tools,
+                 client_id = _request_client_id(http, obj),
                      should_stop = () -> !isopen(http))
         catch err
             return send_error(http, error_status(err), sprint(showerror, err))
@@ -563,6 +585,7 @@ function handle_ollama_chat(http, host::ModelHost, obj)
     start_stream(http, "application/x-ndjson")
     result = try
         run_chat(host, model, collect(messages); opts = opts, tools = tools,
+                 client_id = _request_client_id(http, obj),
                  should_stop = () -> !isopen(http),
                  on_token = piece -> begin
             stream_write(http, JSON.json((
@@ -721,6 +744,7 @@ function handle_systemone(http, host::ModelHost, obj)
     opts = request_options(Dict{String,Any}("model" => model, "temperature" => 0.0))
     result = try
         run_chat(host, model, messages; opts = opts,
+                 client_id = _request_client_id(http, obj),
                  should_stop = () -> !isopen(http))
     catch err
         return send_error(http, error_status(err), sprint(showerror, err))
@@ -779,6 +803,7 @@ function handle_openai_chat(http, host::ModelHost, obj)
     if !streaming
         result = try
             run_chat(host, model, collect(messages); opts = opts, tools = tools,
+                 client_id = _request_client_id(http, obj),
                      should_stop = () -> !isopen(http))
         catch err
             return send_error(http, error_status(err), sprint(showerror, err); openai = true)
@@ -833,6 +858,7 @@ function handle_openai_chat(http, host::ModelHost, obj)
     end
     result = try
         run_chat(host, model, collect(messages); opts = opts, tools = tools,
+                 client_id = _request_client_id(http, obj),
                  should_stop = () -> !isopen(http),
                  on_token = piece -> begin
             sse((id = id, object = "chat.completion.chunk", created = created, model = model,
@@ -1000,6 +1026,8 @@ function handle_request(http, host::ModelHost; verbose::Bool = false,
                                          loading_model = host.loading_name[],
                                          slots = kv_cache_slots(),
                                          prefix_cache = prefix_cache_stats()))
+        elseif method == "GET" && path == "/api/client-slots"
+            return send_json(http, 200, slot_snapshot())
         elseif method == "GET" && path == "/api/model/slots"
             obj = try
                 json_body(body)

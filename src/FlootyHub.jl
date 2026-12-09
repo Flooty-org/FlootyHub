@@ -23,6 +23,7 @@ include("registry.jl")
 include("metadata.jl")
 include("kvcache.jl")
 include("store.jl")
+include("slots.jl")
 include("engine.jl")
 include("server.jl")
 include("cli.jl")
@@ -41,6 +42,7 @@ export ModelEntry, ModelRegistry, model_record,
        Engine, ModelHost, host_engine!, close_engine!, touch!, unload_idle!, unload_model!, preload_model!, reload_model!,
        engine_live_settings,
        chat_prompt, generate_text,
+       SlotManager, SLOT_MANAGER, configure_slots!, acquire_slot!, release_slot!, slot_snapshot,
        run_chat, serve_hub, request_options, run_cli, HUB_VERSION,
        HUB_NAMED_PORT, named_port_url, register_named_port!, remap_named_port!,
        resolve_named_port_url, stop_hub, hub_api_url,

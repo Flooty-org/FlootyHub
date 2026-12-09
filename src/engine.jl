@@ -206,7 +206,10 @@ function publish_metrics(; active::Bool, model::AbstractString = "",
                          phase::AbstractString = "idle", prompt_tokens::Int = 0,
                          generated::Int = 0, elapsed::Float64 = 0.0,
                          decode_tps::Float64 = 0.0, prompt_tps::Float64 = 0.0,
-                         start_ts::Float64 = 0.0)
+                         start_ts::Float64 = 0.0,
+                         client::AbstractString = "", slot::AbstractString = "",
+                         slot_mode::AbstractString = "", seq_id::Integer = 0,
+                         queue_depth::Integer = 0, active_clients::Integer = 0)
     mkpath(dirname(METRICS_FILE))
     tmp = METRICS_FILE * ".tmp"
     open(tmp, "w") do io
@@ -220,6 +223,12 @@ function publish_metrics(; active::Bool, model::AbstractString = "",
         println(io, "prompt_tps=", prompt_tps)
         println(io, "start_ts=", start_ts)
         println(io, "ts=", time())
+        println(io, "client=", client)
+        println(io, "slot=", slot)
+        println(io, "slot_mode=", slot_mode)
+        println(io, "seq_id=", seq_id)
+        println(io, "queue_depth=", queue_depth)
+        println(io, "active_clients=", active_clients)
     end
     mv(tmp, METRICS_FILE; force = true)
     return
@@ -482,8 +491,8 @@ function set_prefix_kv!(on::Bool)
     return PREFIX_KV_ENABLED[]
 end
 const _PREFIX_LOCK = ReentrantLock()
-# One live KV prefix per context (sequence 0), keyed by ctx pointer.
-const _PREFIX_TOKENS = Dict{UInt,Vector{Int32}}()
+# One live KV prefix per (context, sequence), so slot modes never mix clients.
+const _PREFIX_TOKENS = Dict{Tuple{UInt,Int},Vector{Int32}}()
 const _PREFIX_STATS = Dict{String,Int}("hits" => 0, "misses" => 0, "reused_tokens" => 0)
 
 """
@@ -493,30 +502,33 @@ Reuse the live KV prefix in sequence 0 when the new prompt strictly EXTENDS the
 cached token stream (prefill only the delta at position n_past — M-RoPE safe, no
 trim). Otherwise clear and prefill from 0. Disabled: always clear, prefill from 0.
 """
-function _prefix_slot_prepare!(engine::Engine, ptoks::Vector{Int32})
+function _prefix_slot_prepare!(engine::Engine, ptoks::Vector{Int32}; seq_id::Int = 0)
     if !PREFIX_KV_ENABLED[]
-        FlootyLlamaCpp.memory_clear!(engine.ctx)
-        return (0, 0)
+        seq_id == 0 && FlootyLlamaCpp.memory_clear!(engine.ctx)
+        return (seq_id, 0)
     end
     return lock(_PREFIX_LOCK) do
-        key = UInt(engine.ctx.ptr)
+        key = (UInt(engine.ctx.ptr), seq_id)
         stored = get(_PREFIX_TOKENS, key, Int32[])
         L = length(stored)
         if L > 0 && length(ptoks) > L && @views stored[1:L] == ptoks[1:L]
             _PREFIX_STATS["hits"] += 1
             _PREFIX_STATS["reused_tokens"] += L
-            return (0, L)
+            return (seq_id, L)
         end
         _PREFIX_STATS["misses"] += 1
-        FlootyLlamaCpp.memory_clear!(engine.ctx)
-        return (0, 0)
+        # memory_clear! wipes every sequence; isolated slots must not erase
+        # another client's KV. A full prefill overwrites positions 0..L-1.
+        seq_id == 0 && FlootyLlamaCpp.memory_clear!(engine.ctx)
+        return (seq_id, 0)
     end
 end
 
-function _prefix_slot_finish!(engine::Engine, seq::Int, ptoks::Vector{Int32}, gen_tokens)
+function _prefix_slot_finish!(engine::Engine, seq::Int, ptoks::Vector{Int32}, gen_tokens;
+                              seq_id::Int = 0)
     PREFIX_KV_ENABLED[] || return nothing
     lock(_PREFIX_LOCK) do
-        _PREFIX_TOKENS[UInt(engine.ctx.ptr)] = vcat(ptoks, gen_tokens)
+        _PREFIX_TOKENS[(UInt(engine.ctx.ptr), seq_id)] = vcat(ptoks, gen_tokens)
     end
     return nothing
 end
@@ -557,13 +569,19 @@ function generate_text(engine::Engine, prompt::AbstractString;
                            120.0),
                        prefill_seconds::Float64 = something(
                            tryparse(Float64, get(ENV, "FLOOTY_MAX_PREFILL_SECONDS", "")),
-                           300.0))
+                           300.0),
+                       client::AbstractString = "", slot::AbstractString = "",
+                       slot_mode::AbstractString = "", seq_id::Int = 0,
+                       queue_depth::Int = 0, active_clients::Int = 0)
+    slot_meta = (client = client, slot = slot, slot_mode = slot_mode, seq_id = seq_id,
+                 queue_depth = queue_depth, active_clients = active_clients)
     start_ts = time()
     started = time_ns()
     prompt_tokens = length(FlootyLlamaCpp.tokenize(engine.model, String(prompt);
                                                    add_special=false, parse_special=true))
-    publish_metrics(active = true, model = engine.name, phase = "prefill",
-                    prompt_tokens = prompt_tokens, start_ts = start_ts)
+    publish_metrics(; slot_meta..., active = true, model = engine.name,
+                      phase = "prefill", prompt_tokens = prompt_tokens,
+                      start_ts = start_ts)
     available = engine.n_ctx - prompt_tokens - 4
     available > 0 || throw(ArgumentError(
         "prompt uses $(prompt_tokens) tokens but the model context is $(engine.n_ctx); " *
@@ -599,11 +617,11 @@ function generate_text(engine::Engine, prompt::AbstractString;
         dec = ft > 0 ? eval_count[] / max(now - ft, 0.001) : 0.0
         ptps = ft > 0 && prefill_start[] > 0 ?
                prompt_tokens / max(ft - prefill_start[], 0.001) : 0.0
-        publish_metrics(active = true, model = engine.name,
-                        phase = ft > 0 ? "decode" : "prefill",
-                        prompt_tokens = prompt_tokens, generated = eval_count[],
-                        elapsed = el, decode_tps = dec, prompt_tps = ptps,
-                        start_ts = start_ts)
+        publish_metrics(; slot_meta..., active = true, model = engine.name,
+                          phase = ft > 0 ? "decode" : "prefill",
+                          prompt_tokens = prompt_tokens, generated = eval_count[],
+                          elapsed = el, decode_tps = dec, prompt_tps = ptps,
+                          start_ts = start_ts)
     end
 
     function check_cancel()
@@ -721,7 +739,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
             # a different request would corrupt the model's context. Clear it.
             ptoks = FlootyLlamaCpp.tokenize(engine.model, String(prompt);
                                             add_special = false, parse_special = true)
-            slot_seq, slot_past = _prefix_slot_prepare!(engine, ptoks)
+            slot_seq, slot_past = _prefix_slot_prepare!(engine, ptoks; seq_id = seq_id)
             gen_tokens = Int32[]
             prefill_start[] = time()
             FlootyLlamaCpp.generate(engine.ctx, String(prompt);
@@ -738,19 +756,19 @@ function generate_text(engine::Engine, prompt::AbstractString;
                                     token_sink = gen_tokens,
                                     add_special = false,
                                     parse_special = true)
-            _prefix_slot_finish!(engine, slot_seq, ptoks, gen_tokens)
+            _prefix_slot_finish!(engine, slot_seq, ptoks, gen_tokens; seq_id = seq_id)
         end
     finally
         FlootyLlamaCpp.safe_free_sampler(sampler)
         el = (time_ns() - started) / 1e9
         ft = first_token[]
-        publish_metrics(active = false, model = engine.name, phase = "idle",
-                        prompt_tokens = prompt_tokens, generated = eval_count[],
-                        elapsed = el,
-                        decode_tps = ft > 0 ? eval_count[] / max(time() - ft, 0.001) : 0.0,
-                        prompt_tps = ft > 0 && prefill_start[] > 0 ?
-                                     prompt_tokens / max(ft - prefill_start[], 0.001) : 0.0,
-                        start_ts = start_ts)
+        publish_metrics(; slot_meta..., active = false, model = engine.name,
+                          phase = "idle", prompt_tokens = prompt_tokens,
+                          generated = eval_count[], elapsed = el,
+                          decode_tps = ft > 0 ? eval_count[] / max(time() - ft, 0.001) : 0.0,
+                          prompt_tps = ft > 0 && prefill_start[] > 0 ?
+                                       prompt_tokens / max(ft - prefill_start[], 0.001) : 0.0,
+                          start_ts = start_ts)
     end
     if cancelled[]
         pending = ""
@@ -832,6 +850,8 @@ function host_engine!(host::ModelHost, name::AbstractString)
                                      n_gpu_layers = n_gpu_default,
                                      n_threads = n_threads_default,
                                      cache_enabled = host.cache_enabled)
+                np = something(tryparse(Int, get(defaults, "np", "")), 1)
+                configure_slots!(SLOT_MANAGER; max_sequences = np)
             catch
                 host.engine = nothing
                 rethrow()
