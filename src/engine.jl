@@ -354,6 +354,8 @@ function _coerce_arg(value::AbstractString)
 end
 
 function _parse_tool_calls(text::AbstractString)
+    # Payload parsing belongs to the protocol layer (FlootyStreams); this layer
+    # only splits the raw channel blocks emitted by FlootyLlamaCpp.
     calls = Any[]
     pos = 1
     while true
@@ -362,40 +364,8 @@ function _parse_tool_calls(text::AbstractString)
         j = findnext(TOOL_CALL_CLOSE, text, last(i) + 1)
         j === nothing && break
         block = text[last(i) + 1:prevind(text, first(j))]
-        m = match(Regex("\u003cfunction=([^>\n]+)\u003e"), block)
-        if m !== nothing
-            name = String(m.captures[1])
-            args = Dict{String,Any}()
-            for pm in eachmatch(Regex("\u003cparameter=([^>\n]+)\u003e\\s*(.*?)\\s*\u003c/parameter\u003e", "s"), block)
-                args[String(pm.captures[1])] = _coerce_arg(String(pm.captures[2]))
-            end
-            push!(calls, Dict{String,Any}(
-                "id" => "call_" * string(uuid4()),
-                "type" => "function",
-                "function" => Dict{String,Any}(
-                    "name" => name,
-                    "arguments" => JSON.json(args),
-                ),
-            ))
-        else
-            parsed = try
-                JSON.parse(strip(block); dicttype = Dict{String,Any})
-            catch
-                nothing
-            end
-            if parsed isa AbstractDict
-                fn = get(parsed, "function", parsed)
-                name = String(get(fn, "name", ""))
-                args = get(fn, "arguments", Dict{String,Any}())
-                args isa AbstractString || (args = JSON.json(args))
-                push!(calls, Dict{String,Any}(
-                    "id" => String(get(parsed, "id", "call_" * string(uuid4()))),
-                    "type" => "function",
-                    "function" => Dict{String,Any}("name" => name,
-                                                   "arguments" => args),
-                ))
-            end
-        end
+        call = FlootyStreams.parse_tool_block(block)
+        call === nothing || push!(calls, call)
         pos = last(j) + 1
     end
     return calls
@@ -415,10 +385,29 @@ function _render_prompt(::Val{:qwen4exp}, engine::Engine,
     # FlootyLlamaCpp's shim) so the prompt MATCHES the parser that splits
     # reasoning/tool calls — otherwise the model's native channel tokens leak.
     if FlootyLlamaCpp._shim_available()
-        chat = [FlootyLlamaCpp.ChatMessage(e.role == "developer" ? "system" : e.role,
-                                           e.content) for e in entries]
-        return FlootyLlamaCpp.apply_chat_template(engine.model, chat;
-                                                  add_generation_prompt = true)
+        # The shim renders the real Jinja template, but its message struct has no
+        # tool field. Put the tool definitions in the system message so the model
+        # can see them; the shim's parser still handles its native tool output.
+        toolbuf = IOBuffer()
+        _render_tool_defs(toolbuf, tools)
+        tool_text = String(take!(toolbuf))
+        chat = FlootyLlamaCpp.ChatMessage[]
+        inserted = false
+        for e in entries
+            role = e.role == "developer" ? "system" : e.role
+            content = e.content
+            if !inserted && role == "system" && !isempty(tool_text)
+                content = string(content, tool_text)
+                inserted = true
+            end
+            push!(chat, FlootyLlamaCpp.ChatMessage(role, content))
+        end
+        if !inserted && !isempty(tool_text)
+            pushfirst!(chat, FlootyLlamaCpp.ChatMessage("system", lstrip(tool_text)))
+        end
+        rendered = FlootyLlamaCpp.apply_chat_template(engine.model, chat;
+                                                      add_generation_prompt = true)
+        return rendered
     end
     io = IOBuffer()
     print(io, "\u003c|im_start|\u003esystem\nReasoning effort is set to ",

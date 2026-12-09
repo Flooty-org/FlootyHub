@@ -2,6 +2,7 @@ module FlootyHub
 
 using Dates
 import FlootyLlamaCpp
+import FlootyStreams
 using FlootyStreams: set_llamacpp_base_url!
 using FlootyAbstract: AbstractPersistable, save!, load
 using FlootyPersistence: JSONBackend
