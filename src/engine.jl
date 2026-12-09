@@ -850,7 +850,8 @@ function host_engine!(host::ModelHost, name::AbstractString)
                                      n_gpu_layers = n_gpu_default,
                                      n_threads = n_threads_default,
                                      cache_enabled = host.cache_enabled)
-                np = something(tryparse(Int, get(defaults, "np", "")), 1)
+                np = something(tryparse(Int, get(ENV, "FLOOTY_SLOT_SEQUENCES", "")),
+                               tryparse(Int, get(defaults, "np", "")), 1)
                 configure_slots!(SLOT_MANAGER; max_sequences = np)
             catch
                 host.engine = nothing
