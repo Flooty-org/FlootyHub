@@ -847,8 +847,9 @@ end
 
 ModelHost(; n_ctx::Int = 0, n_gpu_layers::Int = 99, n_threads::Int = 4,
           cache_enabled::Bool = true) =
-    ModelHost(ReentrantLock(), nothing, n_ctx, n_gpu_layers, n_threads,
-              Ref(false), Ref(""), Ref(0.0), Bool(cache_enabled))
+    ModelHost(ReentrantLock(), nothing, Dict{String,Engine}(), n_ctx,
+              n_gpu_layers, n_threads, Ref(false), Ref(""), Ref(0.0),
+              Bool(cache_enabled))
 
 touch!(host::ModelHost) = (host.last_used[] = time(); nothing)
 
