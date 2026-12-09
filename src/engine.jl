@@ -656,10 +656,6 @@ function generate_text(engine::Engine, prompt::AbstractString;
         now = time()
         now - last_pub[] < 0.5 && return
         last_pub[] = now
-        if first_token[] == 0.0 && eval_count[] > 0
-            first_token[] = now
-            deadline = max(deadline, now + max(1.0, deadline_seconds))
-        end
         ft = first_token[]
         el = (time_ns() - started) / 1e9
         dec = ft > 0 ? eval_count[] / max(now - ft, 0.001) : 0.0
@@ -680,8 +676,18 @@ function generate_text(engine::Engine, prompt::AbstractString;
         return true
     end
 
+    # Rolling deadline: any emitted token proves progress, so the idle timeout
+    # is measured from the latest token rather than from the first one.
+    function touch_deadline!()
+        now = time()
+        first_token[] == 0.0 && (first_token[] = now)
+        deadline = max(deadline, now + max(1.0, deadline_seconds))
+        return nothing
+    end
+
     emit_visible(text) = begin
         isempty(text) && return true
+        touch_deadline!()
         check_cancel() || return false
         eval_count[] += 1
         publish_progress()
@@ -692,6 +698,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
 
     emit_thinking(text) = begin
         isempty(text) && return true
+        touch_deadline!()
         check_cancel() || return false
         eval_count[] += 1
         publish_progress()
@@ -705,6 +712,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
     tool_buf = ""
 
     function route_tools(text)
+        touch_deadline!()
         check_cancel() || return false
         tool_buf *= text
         while !isempty(tool_buf)
@@ -796,8 +804,11 @@ function generate_text(engine::Engine, prompt::AbstractString;
                                     callback = feed,
                                     on_thinking = emit_thinking,
                                     on_tool_call = parse_tool_calls ?
-                                        (block -> print(tool_text, TOOL_CALL_OPEN,
-                                                        block, TOOL_CALL_CLOSE)) : nothing,
+                                        (block -> begin
+                                            touch_deadline!()
+                                            print(tool_text, TOOL_CALL_OPEN,
+                                                  block, TOOL_CALL_CLOSE)
+                                        end) : nothing,
                                     thinking_prefill = thinking_prefill,
                                     chat_records = chat_records,
                                     seq_id = slot_seq, n_past = slot_past,
