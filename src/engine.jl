@@ -106,7 +106,7 @@ function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
     effort in ("xhigh", "high", "low", "off") || (effort = "high")
     return Engine(entry.name, model, ctx, ReentrantLock(),
                   Int(ctx.n_ctx), time(), model_system(entry),
-                  cache_key, cache_active, effort)
+                  cache_key, cache_active, effort, time())
 end
 
 function close_engine!(engine::Engine)
