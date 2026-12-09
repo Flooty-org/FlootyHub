@@ -685,6 +685,20 @@ function generate_text(engine::Engine, prompt::AbstractString;
         return nothing
     end
 
+    function emit_callback(f, text)
+        f === nothing && return true
+        try
+            f(text)
+            return true
+        catch err
+            # A dead SSE client must stop generation cleanly and be treated as
+            # a cancellation so the prefix/KV save stores only the prompt.
+            cancelled[] = true
+            @debug "stream callback failed; treating as cancellation" exception = err
+            return false
+        end
+    end
+
     emit_visible(text) = begin
         isempty(text) && return true
         touch_deadline!()
@@ -692,7 +706,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
         eval_count[] += 1
         publish_progress()
         write(output, text)
-        on_token === nothing || on_token(text)
+        emit_callback(on_token, text) || return false
         return true
     end
 
@@ -703,7 +717,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
         eval_count[] += 1
         publish_progress()
         write(thinking_out, text)
-        on_thinking === nothing || on_thinking(text)
+        emit_callback(on_thinking, text) || return false
         return true
     end
 
