@@ -465,7 +465,6 @@ function run_chat(host::ModelHost, model::AbstractString, messages;
                   opts = request_options((;)))
     slot = acquire_slot!(SLOT_MANAGER, client_id)
     try
-    lock(host.lock) do
         engine = host_engine!(host, model)
         prompt = chat_prompt(engine, messages; reasoning_effort = opts.reasoning_effort,
                              tools = tools)
@@ -505,7 +504,6 @@ function run_chat(host::ModelHost, model::AbstractString, messages;
         end
         touch!(host)
         return result
-    end
     finally
         release_slot!(SLOT_MANAGER, slot)
     end
@@ -645,13 +643,11 @@ function handle_ollama_generate(http, host::ModelHost, obj)
 
     if !streaming
         result = try
-            lock(host.lock) do
-                engine = host_engine!(host, model)
-                result = generate_text(engine, prompt; generation_kwargs(opts)...,
-                                       should_stop = () -> !isopen(http))
-                touch!(host)
-                result
-            end
+            engine = host_engine!(host, model)
+            result = generate_text(engine, prompt; generation_kwargs(opts)...,
+                                   should_stop = () -> !isopen(http))
+            touch!(host)
+            result
         catch err
             return send_error(http, error_status(err), sprint(showerror, err))
         end
@@ -670,10 +666,9 @@ function handle_ollama_generate(http, host::ModelHost, obj)
 
     start_stream(http, "application/x-ndjson")
     result = try
-        lock(host.lock) do
-            engine = host_engine!(host, model)
-            generate_text(engine, prompt; generation_kwargs(opts)...,
-                          should_stop = () -> !isopen(http), on_token = piece -> begin
+        engine = host_engine!(host, model)
+        generate_text(engine, prompt; generation_kwargs(opts)...,
+                      should_stop = () -> !isopen(http), on_token = piece -> begin
                 stream_write(http, JSON.json((
                     model = model,
                     created_at = created,
@@ -681,7 +676,6 @@ function handle_ollama_generate(http, host::ModelHost, obj)
                     done = false,
                 )) * "\n")
             end)
-        end
     catch err
         stream_write(http, JSON.json((error = sprint(showerror, err),)) * "\n")
         finish_stream(http)
@@ -908,13 +902,11 @@ function handle_openai_completions(http, host::ModelHost, obj)
 
     if !streaming
         result = try
-            lock(host.lock) do
-                engine = host_engine!(host, model)
-                result = generate_text(engine, prompt; generation_kwargs(opts)...,
-                                       should_stop = () -> !isopen(http))
-                touch!(host)
-                result
-            end
+            engine = host_engine!(host, model)
+            result = generate_text(engine, prompt; generation_kwargs(opts)...,
+                                   should_stop = () -> !isopen(http))
+            touch!(host)
+            result
         catch err
             return send_error(http, error_status(err), sprint(showerror, err); openai = true)
         end
@@ -930,10 +922,9 @@ function handle_openai_completions(http, host::ModelHost, obj)
 
     start_stream(http, "text/event-stream")
     result = try
-        lock(host.lock) do
-            engine = host_engine!(host, model)
-            result = generate_text(engine, prompt; generation_kwargs(opts)...,
-                                    should_stop = () -> !isopen(http), on_token = piece -> begin
+        engine = host_engine!(host, model)
+        result = generate_text(engine, prompt; generation_kwargs(opts)...,
+                                should_stop = () -> !isopen(http), on_token = piece -> begin
                 stream_write(http, "data: " * JSON.json((
                     id = id, object = "text_completion", created = created, model = model,
                     choices = [(index = 0, text = piece, finish_reason = nothing)],
@@ -941,7 +932,6 @@ function handle_openai_completions(http, host::ModelHost, obj)
             end)
             touch!(host)
             result
-        end
     catch err
         stream_write(http, "data: " * JSON.json((error = (message = sprint(showerror, err),),)) * "\n\n")
         stream_write(http, "data: [DONE]\n\n")
@@ -1098,8 +1088,10 @@ function handle_request(http, host::ModelHost; verbose::Bool = false,
                 Dict{String,Any}()
             end
             save = as_bool(json_get(obj, :save, true))
+            target = json_get(obj, :model, nothing)
+            target === nothing || (target = as_string(target))
             unloaded = try
-                unload_model!(host; save = save)
+                unload_model!(host; save = save, name = target)
             catch err
                 return send_error(http, 500, sprint(showerror, err))
             end

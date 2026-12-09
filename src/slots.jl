@@ -59,12 +59,9 @@ function resolve_slot_mode(; requested::AbstractString = get(ENV, "FLOOTY_SLOT_M
         warning = "unknown slot mode '$requested'; using logical"
     end
 
-    # True parallel decode needs a separate context per client. Until those are
-    # available, isolated KV sequences are the safe memory-aware fallback.
-    if mode == "parallel"
-        warning = "parallel decode needs per-client contexts; using isolated KV sequences"
-        mode = "isolated"
-    end
+    # Parallel mode keeps one engine (context) per model resident, so calls to
+    # different models never block each other or reload a model. Same-model
+    # calls still serialize on that engine's lock.
     allow_isolated = lowercase(strip(get(ENV, "FLOOTY_SLOT_ISOLATED", "0"))) in
                      ("1", "true", "on")
     if mode == "isolated" && !allow_isolated

@@ -22,6 +22,7 @@ mutable struct Engine
     cache_key::String
     cache_active::Bool
     reasoning_effort::String
+    last_used::Float64
 end
 
 function _tensor_override_pairs(raw::AbstractString)
@@ -832,6 +833,9 @@ end
 mutable struct ModelHost
     lock::ReentrantLock
     engine::Union{Engine,Nothing}
+    # Resident engines keyed by model name. `engine` is the most recently used
+    # one, kept for the admin endpoints and default model selection.
+    engines::Dict{String,Engine}
     n_ctx::Int
     n_gpu_layers::Int
     n_threads::Int
@@ -848,46 +852,72 @@ ModelHost(; n_ctx::Int = 0, n_gpu_layers::Int = 99, n_threads::Int = 4,
 
 touch!(host::ModelHost) = (host.last_used[] = time(); nothing)
 
+function _evict_engine!(host::ModelHost)
+    isempty(host.engines) && return false
+    victim_name = reduce((a, b) -> host.engines[a].last_used <= host.engines[b].last_used ?
+                                   a : b, collect(keys(host.engines)))
+    victim = host.engines[victim_name]
+    delete!(host.engines, victim_name)
+    close_engine!(victim)
+    host.engine === victim && (host.engine = isempty(host.engines) ? nothing :
+                               values(host.engines) |> first)
+    @debug "evicted idle model engine" model = victim_name
+    return true
+end
+
+function _ensure_engine_budget!(host::ModelHost)
+    max_models = something(tryparse(Int, get(ENV, "FLOOTY_PARALLEL_MAX_MODELS", "3")), 3)
+    min_free = something(tryparse(Float64, get(ENV, "FLOOTY_PARALLEL_MIN_FREE_GB", "6")), 6.0)
+    while !isempty(host.engines)
+        free = _free_memory_gb()
+        (length(host.engines) >= max_models || free < min_free) || break
+        _evict_engine!(host)
+    end
+    return nothing
+end
+
 function host_engine!(host::ModelHost, name::AbstractString)
     name = strip_provider_prefix(String(name))
-    # Fast path: already loaded.
-    lock(host.lock) do
-        if host.engine !== nothing && host.engine.name == name
+    cached = lock(host.lock) do
+        e = get(host.engines, name, nothing)
+        if e !== nothing
+            e.last_used = time()
+            host.engine = e
             touch!(host)
-            return host.engine
         end
+        e
     end
+    cached === nothing || return cached
+
     entry = model_entry(name)
     entry === nothing && error("model '$(name)' not found")
     host.loading[] = true
     host.loading_name[] = name
     try
-        lock(host.lock) do
-            if host.engine !== nothing && host.engine.name == name
+        return lock(host.lock) do
+            e = get(host.engines, name, nothing)
+            if e !== nothing
+                e.last_used = time()
+                host.engine = e
                 touch!(host)
-                return host.engine
+                return e
             end
-            old = host.engine
-            host.engine = nothing
-            old === nothing || close_engine!(old)
-            try
-                defaults = merge(model_defaults(entry), engine_live_settings())
-                n_ctx_default = something(tryparse(Int, get(defaults, "ctx", "")), host.n_ctx)
-                n_gpu_default = something(tryparse(Int, get(defaults, "ngl", get(defaults, "gpu", ""))), host.n_gpu_layers)
-                n_threads_default = something(tryparse(Int, get(defaults, "threads", "")), host.n_threads)
-                host.engine = Engine(entry; n_ctx = n_ctx_default,
-                                     n_gpu_layers = n_gpu_default,
-                                     n_threads = n_threads_default,
-                                     cache_enabled = host.cache_enabled)
-                np = something(tryparse(Int, get(ENV, "FLOOTY_SLOT_SEQUENCES", "")),
-                               tryparse(Int, get(defaults, "np", "")), 1)
-                configure_slots!(SLOT_MANAGER; max_sequences = np)
-            catch
-                host.engine = nothing
-                rethrow()
-            end
+            _ensure_engine_budget!(host)
+            defaults = merge(model_defaults(entry), engine_live_settings())
+            n_ctx_default = something(tryparse(Int, get(defaults, "ctx", "")), host.n_ctx)
+            n_gpu_default = something(tryparse(Int, get(defaults, "ngl", get(defaults, "gpu", ""))), host.n_gpu_layers)
+            n_threads_default = something(tryparse(Int, get(defaults, "threads", "")), host.n_threads)
+            engine = Engine(entry; n_ctx = n_ctx_default,
+                            n_gpu_layers = n_gpu_default,
+                            n_threads = n_threads_default,
+                            cache_enabled = host.cache_enabled)
+            host.engines[name] = engine
+            host.engine = engine
+            np = something(tryparse(Int, get(ENV, "FLOOTY_SLOT_SEQUENCES", "")),
+                           tryparse(Int, get(defaults, "np", "")), 1)
+            configure_slots!(SLOT_MANAGER; max_sequences = np)
             touch!(host)
-            return host.engine
+            return engine
         end
     finally
         host.loading[] = false
@@ -895,26 +925,38 @@ function host_engine!(host::ModelHost, name::AbstractString)
     end
 end
 
-"Save the active model's KV slot, then release its context/model from GPU/CPU memory."
-function unload_model!(host::ModelHost; save::Bool = true)::Bool
-    lock(host.lock) do
-        engine = host.engine
-        engine === nothing && return false
-        host.engine = nothing
-        if save && !isempty(engine.cache_key) && engine.cache_active
-            try
-                save_kv_cache!(engine.ctx, engine.cache_key;
-                               name = engine.name, n_ctx = engine.n_ctx)
-            catch err
-                @debug "could not save llama.cpp KV cache" model = engine.name exception = err
+"Save KV slots and release one or all resident model engines."
+function unload_model!(host::ModelHost; save::Bool = true, name::Union{Nothing,AbstractString}=nothing)::Bool
+    targets = Engine[]
+    return lock(host.lock) do
+        if name === nothing
+            append!(targets, values(host.engines))
+            empty!(host.engines)
+            host.engine = nothing
+        else
+            key = strip_provider_prefix(String(name))
+            e = pop!(host.engines, key, nothing)
+            e === nothing && return false
+            push!(targets, e)
+            host.engine === e && (host.engine = isempty(host.engines) ? nothing :
+                                  first(values(host.engines)))
+        end
+        for engine in targets
+            if save && !isempty(engine.cache_key) && engine.cache_active
                 try
-                    remove_kv_cache!(engine.name)
-                catch
+                    save_kv_cache!(engine.ctx, engine.cache_key;
+                                   name = engine.name, n_ctx = engine.n_ctx)
+                catch err
+                    @debug "could not save llama.cpp KV cache" model = engine.name exception = err
+                    try
+                        remove_kv_cache!(engine.name)
+                    catch
+                    end
                 end
             end
+            FlootyLlamaCpp.safe_free_context(engine.ctx)
+            FlootyLlamaCpp.safe_free_model(engine.model)
         end
-        FlootyLlamaCpp.safe_free_context(engine.ctx)
-        FlootyLlamaCpp.safe_free_model(engine.model)
         return true
     end
 end
@@ -934,30 +976,38 @@ it again with the current LIVE engine settings layered over model defaults. Wait
 for any in-flight generation (which holds `host.lock`) to finish. Returns the new
 loaded info, or `nothing` when no model is loaded.
 """
-function reload_model!(host::ModelHost)
-    lock(host.lock) do
-        engine = host.engine
-        engine === nothing && return nothing
-        name = engine.name
-        host.engine = nothing
-        close_engine!(engine)          # locks engine.lock, saves KV, frees
-        host_engine!(host, name)       # reload with merged LIVE engine settings
-        return loaded_model_info(host)
+function reload_model!(host::ModelHost; name::Union{Nothing,AbstractString}=nothing)
+    target = lock(host.lock) do
+        e = name === nothing ? host.engine : get(host.engines, strip_provider_prefix(String(name)), nothing)
+        e === nothing && return nothing
+        delete!(host.engines, e.name)
+        host.engine === e && (host.engine = nothing)
+        e
     end
+    target === nothing && return nothing
+    close_engine!(target)              # locks engine.lock, saves KV, frees
+    host_engine!(host, target.name)    # reload with merged LIVE engine settings
+    return loaded_model_info(host)
 end
 
 function unload_idle!(host::ModelHost, timeout::Real)
     timeout > 0 || return false
-    return lock(host.lock) do
-        host.engine === nothing && return false
-        time() - host.last_used[] < timeout && return false
-        name = host.engine.name
-        close_engine!(host.engine)
-        host.engine = nothing
-        host.last_used[] = 0.0
-        @info "unloaded idle model" model = name timeout = timeout
-        return true
+    unloaded = String[]
+    lock(host.lock) do
+        for (name, engine) in collect(host.engines)
+            time() - engine.last_used < timeout && continue
+            delete!(host.engines, name)
+            host.engine === engine && (host.engine = isempty(host.engines) ? nothing :
+                                       first(values(host.engines)))
+            push!(unloaded, name)
+            close_engine!(engine)
+        end
+        isempty(unloaded) || (host.last_used[] = 0.0)
     end
+    for name in unloaded
+        @info "unloaded idle model" model = name timeout = timeout
+    end
+    return !isempty(unloaded)
 end
 
 function loaded_model_info(host::ModelHost; blocking::Bool = true)
