@@ -491,7 +491,24 @@ end
 
 function _render_prompt(::Val, engine::Engine, entries::Vector{ChatEntry},
                         effort::AbstractString, tools)
-    chat = [FlootyLlamaCpp.ChatMessage(e.role, e.content) for e in entries]
+    # Tool definitions must reach every model, not just the Qwen-specific
+    # renderer. The model's own Jinja template still handles the message shape.
+    toolbuf = IOBuffer()
+    _render_tool_defs(toolbuf, tools)
+    tool_text = String(take!(toolbuf))
+    chat = FlootyLlamaCpp.ChatMessage[]
+    inserted = false
+    for e in entries
+        content = e.content
+        if !inserted && !isempty(tool_text) && e.role in ("system", "developer")
+            content = string(content, tool_text)
+            inserted = true
+        end
+        push!(chat, FlootyLlamaCpp.ChatMessage(e.role, content))
+    end
+    if !inserted && !isempty(tool_text)
+        pushfirst!(chat, FlootyLlamaCpp.ChatMessage("system", lstrip(tool_text)))
+    end
     try
         return FlootyLlamaCpp.apply_chat_template(engine.model, chat;
                                                   add_generation_prompt = true)
@@ -508,6 +525,7 @@ function _render_prompt(::Val, engine::Engine, entries::Vector{ChatEntry},
                 println(io, "User: ", e.content)
             end
         end
+        isempty(tool_text) || println(io, tool_text)
         print(io, "Assistant:")
         return String(take!(io))
     end
