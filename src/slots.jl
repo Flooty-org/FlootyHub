@@ -65,6 +65,13 @@ function resolve_slot_mode(; requested::AbstractString = get(ENV, "FLOOTY_SLOT_M
         warning = "parallel decode needs per-client contexts; using isolated KV sequences"
         mode = "isolated"
     end
+    allow_isolated = lowercase(strip(get(ENV, "FLOOTY_SLOT_ISOLATED", "0"))) in
+                     ("1", "true", "on")
+    if mode == "isolated" && !allow_isolated
+        warning = "isolated KV sequences are experimental; using logical " *
+                  "(set FLOOTY_SLOT_ISOLATED=1 to opt in)"
+        mode = "logical"
+    end
     if mode == "isolated" && max_sequences < 2
         warning = isempty(warning) ?
             "model np=1 cannot isolate KV sequences; using logical" : warning
