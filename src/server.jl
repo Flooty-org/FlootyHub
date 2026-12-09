@@ -1016,6 +1016,12 @@ function handle_request(http, host::ModelHost; verbose::Bool = false,
                                          loading_model = host.loading_name[],
                                          slots = kv_cache_slots(),
                                          prefix_cache = prefix_cache_stats()))
+        elseif method == "GET" && path == "/api/engines"
+            snapshot = lock(host.lock) do
+                [(name = e.name, n_ctx = e.n_ctx, last_used = e.last_used)
+                 for e in values(host.engines)]
+            end
+            return send_json(http, 200, (engines = snapshot,))
         elseif method == "GET" && path == "/api/client-slots"
             return send_json(http, 200, slot_snapshot())
         elseif method == "GET" && path == "/api/model/slots"
