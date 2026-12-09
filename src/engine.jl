@@ -559,7 +559,7 @@ function _prefix_slot_prepare!(engine::Engine, ptoks::Vector{Int32}; seq_id::Int
         key = (UInt(engine.ctx.ptr), seq_id)
         stored = get(_PREFIX_TOKENS, key, Int32[])
         L = length(stored)
-        if L > 0 && length(ptoks) > L && @views stored[1:L] == ptoks[1:L]
+        if L > 0 && length(ptoks) >= L && @views stored[1:L] == ptoks[1:L]
             _PREFIX_STATS["hits"] += 1
             _PREFIX_STATS["reused_tokens"] += L
             return (seq_id, L)
