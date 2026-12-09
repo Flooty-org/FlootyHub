@@ -789,14 +789,17 @@ function generate_text(engine::Engine, prompt::AbstractString;
         return true
     end
 
+    gen_tokens = Int32[]
+    prefix_ptoks = Int32[]
+    slot_seq = 0
     try
         lock(engine.lock) do
             # Requests carry the full message history, so a cached KV state from
             # a different request would corrupt the model's context. Clear it.
             ptoks = FlootyLlamaCpp.tokenize(engine.model, String(prompt);
                                             add_special = false, parse_special = true)
+            prefix_ptoks = ptoks
             slot_seq, slot_past = _prefix_slot_prepare!(engine, ptoks; seq_id = seq_id)
-            gen_tokens = Int32[]
             prefill_start[] = time()
             FlootyLlamaCpp.generate(engine.ctx, String(prompt);
                                     n_predict = n_predict,
@@ -815,10 +818,15 @@ function generate_text(engine::Engine, prompt::AbstractString;
                                     token_sink = gen_tokens,
                                     add_special = false,
                                     parse_special = true)
-            # On cancellation keep only the prompt in the live prefix so a
-            # client resuming the same prompt reuses the KV we just saved.
+        end
+    finally
+        FlootyLlamaCpp.safe_free_sampler(sampler)
+        # Always persist the live prefix, even when the client disappeared and
+        # an SSE write threw. On cancellation store only the prompt so a resume
+        # of the same prompt reuses this KV.
+        if !isempty(prefix_ptoks)
             prefix_tokens = cancelled[] ? Int32[] : gen_tokens
-            _prefix_slot_finish!(engine, slot_seq, ptoks, prefix_tokens; seq_id = seq_id)
+            _prefix_slot_finish!(engine, slot_seq, prefix_ptoks, prefix_tokens; seq_id = seq_id)
             if cancelled[] && !isempty(engine.cache_key)
                 try
                     engine.cache_active = save_kv_cache!(engine.ctx, engine.cache_key;
@@ -828,8 +836,6 @@ function generate_text(engine::Engine, prompt::AbstractString;
                 end
             end
         end
-    finally
-        FlootyLlamaCpp.safe_free_sampler(sampler)
         el = (time_ns() - started) / 1e9
         ft = first_token[]
         publish_metrics(; slot_meta..., active = false, model = engine.name,
