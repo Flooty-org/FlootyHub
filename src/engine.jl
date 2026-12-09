@@ -235,6 +235,34 @@ function publish_metrics(; active::Bool, model::AbstractString = "",
     return
 end
 
+"Update only the live slot counters in the metrics file, preserving generation stats."
+function refresh_slot_metrics!(manager::SlotManager)
+    isfile(METRICS_FILE) || return nothing
+    lines = readlines(METRICS_FILE)
+    active = count(s -> s.active, values(manager.clients))
+    queue = length(manager.queue)
+    found_active = found_queue = false
+    for i in eachindex(lines)
+        if startswith(lines[i], "active_clients=")
+            lines[i] = "active_clients=" * string(active)
+            found_active = true
+        elseif startswith(lines[i], "queue_depth=")
+            lines[i] = "queue_depth=" * string(queue)
+            found_queue = true
+        end
+    end
+    found_active || push!(lines, "active_clients=" * string(active))
+    found_queue || push!(lines, "queue_depth=" * string(queue))
+    tmp = METRICS_FILE * ".tmp"
+    open(tmp, "w") do io
+        for line in lines
+            println(io, line)
+        end
+    end
+    mv(tmp, METRICS_FILE; force = true)
+    return nothing
+end
+
 struct ChatEntry
     role::String
     content::String

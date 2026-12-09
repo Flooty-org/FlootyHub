@@ -130,6 +130,7 @@ function release_slot!(manager::SlotManager=SLOT_MANAGER, info=nothing)
         slot = get(manager.clients, info.client, nothing)
         slot === nothing || (slot.active = false)
     end
+    refresh_slot_metrics!(manager)
     return nothing
 end
 
