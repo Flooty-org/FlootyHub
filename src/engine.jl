@@ -815,7 +815,18 @@ function generate_text(engine::Engine, prompt::AbstractString;
                                     token_sink = gen_tokens,
                                     add_special = false,
                                     parse_special = true)
-            _prefix_slot_finish!(engine, slot_seq, ptoks, gen_tokens; seq_id = seq_id)
+            # On cancellation keep only the prompt in the live prefix so a
+            # client resuming the same prompt reuses the KV we just saved.
+            prefix_tokens = cancelled[] ? Int32[] : gen_tokens
+            _prefix_slot_finish!(engine, slot_seq, ptoks, prefix_tokens; seq_id = seq_id)
+            if cancelled[] && !isempty(engine.cache_key)
+                try
+                    engine.cache_active = save_kv_cache!(engine.ctx, engine.cache_key;
+                        name = engine.name, n_ctx = engine.n_ctx)
+                catch err
+                    @debug "could not save KV cache on cancellation" model = engine.name exception = err
+                end
+            end
         end
     finally
         FlootyLlamaCpp.safe_free_sampler(sampler)
