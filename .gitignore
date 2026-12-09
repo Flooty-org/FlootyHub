@@ -1,0 +1,5 @@
+# Compiled app bundles are reproducible artifacts, not source.
+@flootyhub/
+flootyhub-app/
+flootyhub-trim-bundle/
+flootyhubx-bundle/

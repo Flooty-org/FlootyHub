@@ -1,8 +1,8 @@
 # This file is machine-generated - editing it directly is not advised
 
-julia_version = "1.13.3"
+julia_version = "1.13.4"
 manifest_format = "2.1"
-project_hash = "b285c429268781efd55da57ea10b055927319e45"
+project_hash = "1f2446cc7d83b43e1319e2232651134fac1ebf3d"
 
 [[deps.ArgParse]]
 deps = ["Logging", "TextWrap"]
@@ -125,25 +125,25 @@ uuid = "7b1f6079-737a-58dc-b8bc-7a2ca5c1b5ee"
 version = "1.11.0"
 
 [[deps.FlootyAbstract]]
-deps = ["Dates", "JSON3", "StructTypes", "UUIDs"]
+deps = ["Dates", "UUIDs"]
 path = "../FlootyAbstract"
 uuid = "cebe1fc3-b0aa-42c6-ad50-daf6444249a8"
 version = "0.1.0"
 
 [[deps.FlootyBase]]
-deps = ["Dates", "FlootyAbstract", "StructTypes", "UUIDs"]
+deps = ["Dates", "FlootyAbstract", "StructUtils", "UUIDs"]
 path = "../FlootyBase"
 uuid = "d7457f72-71a4-4f9c-bcc7-a89b19590879"
 version = "0.1.0"
 
 [[deps.FlootyCompute]]
-deps = ["HTTP", "JSON3", "Libdl", "Revise", "Test"]
+deps = ["HTTP", "JSON", "Libdl", "Revise", "Test"]
 path = "../FlootyCompute"
 uuid = "c6a93525-8e48-4f82-b680-707338322753"
 version = "0.1.0"
 
 [[deps.FlootyHub]]
-deps = ["Dates", "Downloads", "FlootyAbstract", "FlootyLlamaCpp", "FlootyPersistence", "FlootyStreams", "HTTP", "JSON3", "NamedPorts", "PackageCompiler", "Pkg", "SHA", "Sockets", "StructTypes", "TOML", "UUIDs"]
+deps = ["Dates", "FlootyAbstract", "FlootyLlamaCpp", "FlootyPersistence", "FlootyStreams", "HTTP", "HuggingFaceHub", "JSON", "NamedPorts", "PackageCompiler", "Pkg", "SHA", "Sockets", "StructUtils", "TOML", "UUIDs"]
 path = "."
 uuid = "508710d8-3e3a-4883-b65f-5cbb141de57d"
 version = "0.1.0"
@@ -155,13 +155,13 @@ uuid = "c0f5e403-be71-47de-97d4-a4cb00cf4b64"
 version = "0.1.0"
 
 [[deps.FlootyPersistence]]
-deps = ["DBInterface", "Dates", "FlootyAbstract", "JSON3", "SQLite", "StructTypes", "UUIDs"]
+deps = ["DBInterface", "Dates", "FlootyAbstract", "JSON", "SQLite", "UUIDs"]
 path = "../FlootyPersistence"
 uuid = "fef2fbbe-16ef-428b-8433-3c3d4a0a1e42"
 version = "0.1.0"
 
 [[deps.FlootyStreams]]
-deps = ["Base64", "Dates", "FlootyAbstract", "FlootyBase", "FlootyCompute", "HTTP", "IOCapture", "JSON", "JSON3", "OrderedCollections", "SHA", "Sockets", "StructTypes", "Test"]
+deps = ["Base64", "Dates", "FlootyAbstract", "FlootyBase", "FlootyCompute", "HTTP", "IOCapture", "JSON", "OrderedCollections", "SHA", "Sockets", "StructUtils", "Test"]
 path = "../FlootyStreams"
 uuid = "6174e9c5-3b68-4377-bc3a-426e3f12d78b"
 version = "0.1.0"
@@ -178,6 +178,13 @@ git-tree-sha1 = "49a7885f0e1c0ecabd51b25f2fd14f26357777e0"
 registries = "General"
 uuid = "cd3eb016-35fb-5094-929b-558a96fad6f3"
 version = "1.11.1"
+
+[[deps.HuggingFaceHub]]
+deps = ["Dates", "Downloads", "HTTP", "JSON3", "Scratch"]
+git-tree-sha1 = "2ad0ac3b6bba279b573291cc73e4038c8ec16dd6"
+registries = "General"
+uuid = "d0076355-e2c0-48e6-a044-05906e51b7fc"
+version = "0.1.2"
 
 [[deps.IOCapture]]
 deps = ["Logging", "Random"]
@@ -256,10 +263,10 @@ version = "1.14.4"
 
 [[deps.JuliaInterpreter]]
 deps = ["CodeTracking", "InteractiveUtils", "Random"]
-git-tree-sha1 = "c35411a62b74a0288934ffcfad4fa8dd09b72630"
+git-tree-sha1 = "28cb2c1b2e8fe3a9aa50ac75f2eead535bc89f05"
 registries = "General"
 uuid = "aa1ae85d-cabe-5617-a682-6adf51b2e16a"
-version = "0.12.2"
+version = "0.12.3"
 
 [[deps.JuliaSyntaxHighlighting]]
 deps = ["StyledStrings"]
@@ -343,7 +350,7 @@ version = "1.11.0"
 
 [[deps.MozillaCACerts_jll]]
 uuid = "14a3606d-f60d-562e-9121-12d972cd8159"
-version = "2026.10.20"
+version = "2026.11.5"
 
 [[deps.NamedPorts]]
 deps = ["ArgParse", "Dates", "Downloads", "FileWatching", "HTTP", "JSON3", "Logging", "Random", "Sockets"]
@@ -357,10 +364,10 @@ version = "1.3.0"
 
 [[deps.OpenSSL]]
 deps = ["BitFlags", "Dates", "MozillaCACerts_jll", "NetworkOptions", "OpenSSL_jll", "Sockets"]
-git-tree-sha1 = "8ade771b131f953e7a02da7198af8c392334a5d8"
+git-tree-sha1 = "3a439152e86b2f771bcb852cd7c575f756af29c8"
 registries = "General"
 uuid = "4d8831e6-92b7-49fb-bdf8-b643e874388c"
-version = "1.10.0"
+version = "1.12.0"
 
 [[deps.OpenSSL_jll]]
 deps = ["Artifacts", "Libdl"]
@@ -403,10 +410,10 @@ weakdeps = ["REPL"]
 
 [[deps.PrecompileTools]]
 deps = ["Preferences"]
-git-tree-sha1 = "edbeefc7a4889f528644251bdb5fc9ab5348bc2c"
+git-tree-sha1 = "1e697ad6f68af89cd3651bbe9b4a7b5d800adf5a"
 registries = "General"
 uuid = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
-version = "1.3.4"
+version = "1.4.0"
 
 [[deps.Preferences]]
 deps = ["TOML"]
@@ -498,10 +505,10 @@ version = "1.11.1"
 
 [[deps.StructUtils]]
 deps = ["Dates", "UUIDs"]
-git-tree-sha1 = "b04bfab37484defe300b2f9ed64469abab2431ff"
+git-tree-sha1 = "d9cfc07e1d1a8985aa9d03870d642b5d7ab2cf33"
 registries = "General"
 uuid = "ec057cc2-7a8d-4b58-b3b3-92acb9f63b42"
-version = "2.12.0"
+version = "2.12.1"
 
     [deps.StructUtils.extensions]
     StructUtilsDBInterfaceExt = ["DBInterface", "Tables"]
@@ -617,7 +624,7 @@ version = "1.70.0+0"
 [[deps.p7zip_jll]]
 deps = ["Artifacts", "CompilerSupportLibraries_jll", "Libdl"]
 uuid = "3f19e933-33d8-53b3-aaab-bd5110c3b7a0"
-version = "17.8.3+0"
+version = "17.8.5+0"
 
 [registries.General]
 url = "https://github.com/JuliaRegistries/General.git"
