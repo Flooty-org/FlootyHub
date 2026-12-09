@@ -51,6 +51,25 @@ function _flag_value(raw::AbstractString)
            (s == "off" || s == "false" || s == "0" ? false : nothing)
 end
 
+"""
+    model_context_window(entry; n_ctx=0, train=0) -> Int
+
+Effective context window after the configured `ctx` and the memory-safe ceiling
+are applied. Used both by the engine and by /v1/models so clients see the same
+number the server will actually honor.
+"""
+function model_context_window(entry::ModelEntry; n_ctx::Int = 0, train::Int = 0)
+    defaults = merge(model_defaults(entry), engine_live_settings())
+    configured = tryparse(Int, get(defaults, "ctx", ""))
+    auto = configured !== nothing ? configured : 4096
+    ceiling = something(tryparse(Int, get(ENV, "FLOOTY_HUB_MAX_CTX", "")),
+                        tryparse(Int, get(ENV, "OLLAMA_CONTEXT_LENGTH", "")), 32768)
+    budget = n_ctx > 0 ? n_ctx : auto
+    budget = max(1, min(budget, ceiling))
+    train > 0 && (budget = min(budget, train))
+    return budget
+end
+
 function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
                 n_threads::Int = 4, cache_enabled::Bool = true)
     path = model_path(entry)
@@ -74,12 +93,7 @@ function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
     train > 0 || (train = 4096)
     # Run at the model's own configured context (model.toml `ctx`), not a tiny
     # hardcoded default — capped to a memory-safe ceiling on small boxes.
-    configured = tryparse(Int, get(defaults, "ctx", ""))
-    auto = configured !== nothing ? configured : max(4096, train)
-    ceiling = something(tryparse(Int, get(ENV, "FLOOTY_HUB_MAX_CTX", "")),
-                        tryparse(Int, get(ENV, "OLLAMA_CONTEXT_LENGTH", "")), 32768)
-    budget = n_ctx > 0 ? n_ctx : auto
-    budget = max(1, min(budget, train, ceiling))
+    budget = model_context_window(entry; n_ctx, train)
     n_batch = something(tryparse(Int, get(defaults, "batch", "")), 512)
     n_ubatch = something(tryparse(Int, get(defaults, "ubatch", "")), 0)
     n_parallel = something(tryparse(Int, get(ENV, "FLOOTY_SLOT_SEQUENCES", "")),
