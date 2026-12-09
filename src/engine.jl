@@ -80,7 +80,8 @@ function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
     budget = max(1, min(budget, train, ceiling))
     n_batch = something(tryparse(Int, get(defaults, "batch", "")), 512)
     n_ubatch = something(tryparse(Int, get(defaults, "ubatch", "")), 0)
-    n_parallel = something(tryparse(Int, get(defaults, "np", "")), 1)
+    n_parallel = something(tryparse(Int, get(ENV, "FLOOTY_SLOT_SEQUENCES", "")),
+                           tryparse(Int, get(defaults, "np", "")), 1)
     type_k = _ggml_type_from_string(String(get(defaults, "ctk", "")))
     type_v = _ggml_type_from_string(String(get(defaults, "ctv", "")))
     flash_attn = _flag_value(String(get(defaults, "fa", "")))
