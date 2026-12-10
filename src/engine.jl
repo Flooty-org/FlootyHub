@@ -62,10 +62,7 @@ function model_context_window(entry::ModelEntry; n_ctx::Int = 0, train::Int = 0)
     defaults = merge(model_defaults(entry), engine_live_settings())
     configured = tryparse(Int, get(defaults, "ctx", ""))
     auto = configured !== nothing ? configured : 4096
-    ceiling = something(tryparse(Int, get(ENV, "FLOOTY_HUB_MAX_CTX", "")),
-                        tryparse(Int, get(ENV, "OLLAMA_CONTEXT_LENGTH", "")), 32768)
     budget = n_ctx > 0 ? n_ctx : auto
-    budget = max(1, min(budget, ceiling))
     train > 0 && (budget = min(budget, train))
     return budget
 end
