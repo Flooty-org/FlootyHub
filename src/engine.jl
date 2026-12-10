@@ -87,7 +87,7 @@ function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
     path === nothing && error("Model '$(entry.name)' is not installed. Run 'flootyhub pull $(entry.name)'.")
     ensure_backend!()
     defaults = merge(model_defaults(entry), engine_live_settings())
-    ple = String(get(defaults, "ple", ""))
+    ple = expand_home(String(get(defaults, "ple", "")))
     overrides = _tensor_override_pairs(get(defaults, "ot", ""))
     lazy_raw = String(get(defaults, "lzm", get(defaults, "lazy", "")))
     model = if isdefined(FlootyLlamaCpp, :_extra_shard_paths)

@@ -171,13 +171,13 @@ function model_metadata(entry::ModelEntry)
     end
     return ModelArtifact(;
         name = entry.name,
+        main = expand_home(entry.artifact_file),
+        mmproj = isempty(entry.mmproj_file) ? "" : expand_home(entry.mmproj_file),
+        draft = isempty(entry.draft_file) ? "" : expand_home(entry.draft_file),
+        template = isempty(entry.template_file) ? "" : expand_home(entry.template_file),
         repo = entry.repo,
         revision = entry.revision,
         quant = entry.quant,
-        main = entry.artifact_file,
-        mmproj = entry.mmproj_file,
-        draft = entry.draft_file,
-        template = entry.template_file,
         system = entry.system,
         defaults = copy(entry.model_defaults),
         capabilities = copy(entry.capabilities),
