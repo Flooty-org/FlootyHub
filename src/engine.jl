@@ -449,7 +449,10 @@ function _render_prompt(::Val{:qwen4exp}, engine::Engine,
     # Delegate prompt rendering to llama.cpp's REAL template engine (through
     # FlootyLlamaCpp's shim) so the prompt MATCHES the parser that splits
     # reasoning/tool calls — otherwise the model's native channel tokens leak.
-    if FlootyLlamaCpp._shim_available()
+    # The shim hard-codes its template kwargs (and this architecture's template
+    # does not force-close thinking), so `off` must use the explicit renderer
+    # below, which emits an empty think block and starts in content state.
+    if FlootyLlamaCpp._shim_available() && effort != "off"
         # The shim renders the real Jinja template, but its message struct has no
         # tool field. Put the tool definitions in the system message so the model
         # can see them; the shim's parser still handles its native tool output.
@@ -471,7 +474,8 @@ function _render_prompt(::Val{:qwen4exp}, engine::Engine,
             pushfirst!(chat, FlootyLlamaCpp.ChatMessage("system", lstrip(tool_text)))
         end
         rendered = FlootyLlamaCpp.apply_chat_template(engine.model, chat;
-                                                      add_generation_prompt = true)
+                                                      add_generation_prompt = true,
+                                                      enable_thinking = effort != "off")
         return rendered
     end
     io = IOBuffer()
@@ -537,7 +541,8 @@ function _render_prompt(::Val, engine::Engine, entries::Vector{ChatEntry},
     end
     try
         return FlootyLlamaCpp.apply_chat_template(engine.model, chat;
-                                                  add_generation_prompt = true)
+                                                  add_generation_prompt = true,
+                                                  enable_thinking = effort != "off")
     catch
         io = IOBuffer()
         for e in entries
