@@ -901,7 +901,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
     end
     isempty(engine.cache_key) || (engine.cache_active = true)
     finish = (cancelled[] || stop_hit[]) ? "stop" :
-             (eval_count[] >= n_predict ? "length" : "stop")
+             (length(gen_tokens) >= n_predict ? "length" : "stop")
     elapsed = time_ns() - started
     text = String(take!(output))
     calls = parse_tool_calls ? _parse_tool_calls(String(take!(tool_text))) : Any[]
