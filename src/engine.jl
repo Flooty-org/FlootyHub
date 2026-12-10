@@ -67,6 +67,20 @@ function model_context_window(entry::ModelEntry; n_ctx::Int = 0, train::Int = 0)
     return budget
 end
 
+"""
+    model_max_tokens(entry; n_ctx=0) -> Int
+
+Generation cap advertised to clients. Prefer the explicit `max_tokens` in the
+model spec; otherwise derive a generous cap from the model's context window.
+"""
+function model_max_tokens(entry::ModelEntry; n_ctx::Int = 0)
+    defaults = merge(model_defaults(entry), engine_live_settings())
+    configured = tryparse(Int, get(defaults, "max_tokens", ""))
+    configured !== nothing && return max(1, configured)
+    ctx = n_ctx > 0 ? n_ctx : model_context_window(entry)
+    return min(16384, max(1024, ctx ÷ 4))
+end
+
 function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
                 n_threads::Int = 4, cache_enabled::Bool = true)
     path = model_path(entry)
