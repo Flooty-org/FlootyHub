@@ -835,6 +835,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
     end
 
     gen_tokens = Int32[]
+    finish_ref = Ref("stop")
     prefix_ptoks = Int32[]
     slot_seq = 0
     try
@@ -861,6 +862,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
                                     chat_records = chat_records,
                                     seq_id = slot_seq, n_past = slot_past,
                                     token_sink = gen_tokens,
+                                    finish_ref = finish_ref,
                                     add_special = false,
                                     parse_special = true)
         end
@@ -906,7 +908,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
     end
     isempty(engine.cache_key) || (engine.cache_active = true)
     finish = (cancelled[] || stop_hit[]) ? "stop" :
-             (length(gen_tokens) >= n_predict ? "length" : "stop")
+             (finish_ref[] == "length" ? "length" : "stop")
     elapsed = time_ns() - started
     text = String(take!(output))
     calls = parse_tool_calls ? _parse_tool_calls(String(take!(tool_text))) : Any[]
