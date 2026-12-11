@@ -124,6 +124,12 @@ function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
     if !isempty(cache_key)
         try
             cache_active = load_kv_cache!(ctx, cache_key)
+            if cache_active && PREFIX_KV_ENABLED[]
+                saved_tokens = load_kv_tokens(cache_key)
+                if !isempty(saved_tokens)
+                    _PREFIX_TOKENS[(UInt(ctx.ptr), 0)] = saved_tokens
+                end
+            end
         catch
             cache_active = false
         end
@@ -139,7 +145,9 @@ function close_engine!(engine::Engine)
     lock(engine.lock) do
         if !isempty(engine.cache_key) && engine.cache_active
             try
-                save_kv_cache!(engine.ctx, engine.cache_key; name = engine.name, n_ctx = engine.n_ctx)
+                save_kv_cache!(engine.ctx, engine.cache_key; name = engine.name,
+                               n_ctx = engine.n_ctx,
+                               tokens = get(_PREFIX_TOKENS, (UInt(engine.ctx.ptr), 0), nothing))
             catch err
                 @debug "could not save llama.cpp KV cache" model = engine.name exception = err
             end
@@ -877,7 +885,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
             if cancelled[] && !isempty(engine.cache_key)
                 try
                     engine.cache_active = save_kv_cache!(engine.ctx, engine.cache_key;
-                        name = engine.name, n_ctx = engine.n_ctx)
+                        name = engine.name, n_ctx = engine.n_ctx, tokens = prefix_ptoks)
                 catch err
                     @debug "could not save KV cache on cancellation" model = engine.name exception = err
                 end
@@ -1041,7 +1049,8 @@ function unload_model!(host::ModelHost; save::Bool = true, name::Union{Nothing,A
             if save && !isempty(engine.cache_key) && engine.cache_active
                 try
                     save_kv_cache!(engine.ctx, engine.cache_key;
-                                   name = engine.name, n_ctx = engine.n_ctx)
+                                   name = engine.name, n_ctx = engine.n_ctx,
+                                   tokens = get(_PREFIX_TOKENS, (UInt(engine.ctx.ptr), 0), nothing))
                 catch err
                     @debug "could not save llama.cpp KV cache" model = engine.name exception = err
                     try
