@@ -460,7 +460,11 @@ function _render_prompt(::Val{:qwen4exp}, engine::Engine,
     # The shim hard-codes its template kwargs (and this architecture's template
     # does not force-close thinking), so `off` must use the explicit renderer
     # below, which emits an empty think block and starts in content state.
-    if FlootyLlamaCpp._shim_available() && effort != "off"
+    # Tool history also bypasses the shim: its message struct carries no
+    # thinking/tool_call_id, so assistant tool calls and tool results would be
+    # lost in rendering and the model can stop empty after a tool result.
+    has_tool_history = any(e -> e.role == "tool" || !isempty(e.tool_calls), entries)
+    if FlootyLlamaCpp._shim_available() && effort != "off" && !has_tool_history
         # The shim renders the real Jinja template, but its message struct has no
         # tool field. Put the tool definitions in the system message so the model
         # can see them; the shim's parser still handles its native tool output.
