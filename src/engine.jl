@@ -62,23 +62,12 @@ function model_context_window(entry::ModelEntry; n_ctx::Int = 0, train::Int = 0)
     defaults = merge(model_defaults(entry), engine_live_settings())
     configured = tryparse(Int, get(defaults, "ctx", ""))
     auto = configured !== nothing ? configured : 4096
+    ceiling = something(tryparse(Int, get(ENV, "FLOOTY_HUB_MAX_CTX", "")),
+                        tryparse(Int, get(ENV, "OLLAMA_CONTEXT_LENGTH", "")), 32768)
     budget = n_ctx > 0 ? n_ctx : auto
+    budget = max(1, min(budget, ceiling))
     train > 0 && (budget = min(budget, train))
     return budget
-end
-
-"""
-    model_max_tokens(entry; n_ctx=0) -> Int
-
-Generation cap advertised to clients. Prefer the explicit `max_tokens` in the
-model spec; otherwise derive a generous cap from the model's context window.
-"""
-function model_max_tokens(entry::ModelEntry; n_ctx::Int = 0)
-    defaults = merge(model_defaults(entry), engine_live_settings())
-    configured = tryparse(Int, get(defaults, "max_tokens", ""))
-    configured !== nothing && return max(1, configured)
-    ctx = n_ctx > 0 ? n_ctx : model_context_window(entry)
-    return min(16384, max(1024, ctx ÷ 4))
 end
 
 function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
@@ -87,7 +76,7 @@ function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
     path === nothing && error("Model '$(entry.name)' is not installed. Run 'flootyhub pull $(entry.name)'.")
     ensure_backend!()
     defaults = merge(model_defaults(entry), engine_live_settings())
-    ple = expand_home(String(get(defaults, "ple", "")))
+    ple = String(get(defaults, "ple", ""))
     overrides = _tensor_override_pairs(get(defaults, "ot", ""))
     lazy_raw = String(get(defaults, "lzm", get(defaults, "lazy", "")))
     model = if isdefined(FlootyLlamaCpp, :_extra_shard_paths)
@@ -124,12 +113,6 @@ function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
     if !isempty(cache_key)
         try
             cache_active = load_kv_cache!(ctx, cache_key)
-            if cache_active && PREFIX_KV_ENABLED[]
-                saved_tokens = load_kv_tokens(cache_key)
-                if !isempty(saved_tokens)
-                    _PREFIX_TOKENS[(UInt(ctx.ptr), 0)] = saved_tokens
-                end
-            end
         catch
             cache_active = false
         end
@@ -145,9 +128,7 @@ function close_engine!(engine::Engine)
     lock(engine.lock) do
         if !isempty(engine.cache_key) && engine.cache_active
             try
-                save_kv_cache!(engine.ctx, engine.cache_key; name = engine.name,
-                               n_ctx = engine.n_ctx,
-                               tokens = get(_PREFIX_TOKENS, (UInt(engine.ctx.ptr), 0), nothing))
+                save_kv_cache!(engine.ctx, engine.cache_key; name = engine.name, n_ctx = engine.n_ctx)
             catch err
                 @debug "could not save llama.cpp KV cache" model = engine.name exception = err
             end
@@ -457,10 +438,7 @@ function _render_prompt(::Val{:qwen4exp}, engine::Engine,
     # Delegate prompt rendering to llama.cpp's REAL template engine (through
     # FlootyLlamaCpp's shim) so the prompt MATCHES the parser that splits
     # reasoning/tool calls — otherwise the model's native channel tokens leak.
-    # The shim hard-codes its template kwargs (and this architecture's template
-    # does not force-close thinking), so `off` must use the explicit renderer
-    # below, which emits an empty think block and starts in content state.
-    if FlootyLlamaCpp._shim_available() && effort != "off"
+    if FlootyLlamaCpp._shim_available()
         # The shim renders the real Jinja template, but its message struct has no
         # tool field. Put the tool definitions in the system message so the model
         # can see them; the shim's parser still handles its native tool output.
@@ -482,8 +460,7 @@ function _render_prompt(::Val{:qwen4exp}, engine::Engine,
             pushfirst!(chat, FlootyLlamaCpp.ChatMessage("system", lstrip(tool_text)))
         end
         rendered = FlootyLlamaCpp.apply_chat_template(engine.model, chat;
-                                                      add_generation_prompt = true,
-                                                      enable_thinking = effort != "off")
+                                                      add_generation_prompt = true)
         return rendered
     end
     io = IOBuffer()
@@ -549,8 +526,7 @@ function _render_prompt(::Val, engine::Engine, entries::Vector{ChatEntry},
     end
     try
         return FlootyLlamaCpp.apply_chat_template(engine.model, chat;
-                                                  add_generation_prompt = true,
-                                                  enable_thinking = effort != "off")
+                                                  add_generation_prompt = true)
     catch
         io = IOBuffer()
         for e in entries
@@ -843,7 +819,6 @@ function generate_text(engine::Engine, prompt::AbstractString;
     end
 
     gen_tokens = Int32[]
-    finish_ref = Ref("stop")
     prefix_ptoks = Int32[]
     slot_seq = 0
     try
@@ -870,7 +845,6 @@ function generate_text(engine::Engine, prompt::AbstractString;
                                     chat_records = chat_records,
                                     seq_id = slot_seq, n_past = slot_past,
                                     token_sink = gen_tokens,
-                                    finish_ref = finish_ref,
                                     add_special = false,
                                     parse_special = true)
         end
@@ -885,7 +859,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
             if cancelled[] && !isempty(engine.cache_key)
                 try
                     engine.cache_active = save_kv_cache!(engine.ctx, engine.cache_key;
-                        name = engine.name, n_ctx = engine.n_ctx, tokens = prefix_ptoks)
+                        name = engine.name, n_ctx = engine.n_ctx)
                 catch err
                     @debug "could not save KV cache on cancellation" model = engine.name exception = err
                 end
@@ -916,7 +890,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
     end
     isempty(engine.cache_key) || (engine.cache_active = true)
     finish = (cancelled[] || stop_hit[]) ? "stop" :
-             (finish_ref[] == "length" ? "length" : "stop")
+             (eval_count[] >= n_predict ? "length" : "stop")
     elapsed = time_ns() - started
     text = String(take!(output))
     calls = parse_tool_calls ? _parse_tool_calls(String(take!(tool_text))) : Any[]
@@ -1049,8 +1023,7 @@ function unload_model!(host::ModelHost; save::Bool = true, name::Union{Nothing,A
             if save && !isempty(engine.cache_key) && engine.cache_active
                 try
                     save_kv_cache!(engine.ctx, engine.cache_key;
-                                   name = engine.name, n_ctx = engine.n_ctx,
-                                   tokens = get(_PREFIX_TOKENS, (UInt(engine.ctx.ptr), 0), nothing))
+                                   name = engine.name, n_ctx = engine.n_ctx)
                 catch err
                     @debug "could not save llama.cpp KV cache" model = engine.name exception = err
                     try

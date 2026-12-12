@@ -413,14 +413,6 @@ function request_options(obj; openai::Bool = false)
     reasoning_effort = lowercase(String(getopt(:reasoning_effort,
                                                get(defaults, "reasoning_effort", "high"))))
     reasoning_effort in ("xhigh", "high", "low", "off") || (reasoning_effort = "high")
-    # Vendor sampling pair for non-thinking mode (model card / playbook):
-    # temp 0.7, top_p 0.80, presence_penalty 1.5, unless the request set them.
-    if reasoning_effort == "off"
-        json_get(source, :temperature, nothing) === nothing && (temperature = 0.7)
-        json_get(source, :top_p, nothing) === nothing && (top_p = 0.80)
-    end
-    presence_penalty = Float64(getopt(:presence_penalty,
-        reasoning_effort == "off" ? 1.5 : 0.0))
     return (
         max_tokens = max_tokens,
         temperature = temperature,
@@ -429,7 +421,7 @@ function request_options(obj; openai::Bool = false)
         min_p = min_p,
         repeat_penalty = repeat_penalty,
         frequency_penalty = Float64(getopt(:frequency_penalty, 0.0)),
-        presence_penalty = presence_penalty,
+        presence_penalty = Float64(getopt(:presence_penalty, 0.0)),
         seed = UInt32(seed_value & 0xffffffff),
         stop = as_stops(json_get(obj, :stop, nothing)),
         reasoning_effort = reasoning_effort,

@@ -32,23 +32,10 @@ function read_kv_cache_bytes(key::AbstractString)
     return read(path)
 end
 
-function save_kv_cache!(ctx, key::AbstractString; name::AbstractString = "",
-                          n_ctx::Integer = 0, tokens::Union{Nothing,Vector{Int32}} = nothing)
+function save_kv_cache!(ctx, key::AbstractString; name::AbstractString = "", n_ctx::Integer = 0)
     isempty(key) && return false
     data = FlootyLlamaCpp.save_state(ctx)
     write_kv_cache_bytes!(key, data)
-    # Persist the token stream alongside the state so a restarted engine knows
-    # which prompt prefix the restored KV actually belongs to.
-    tokens_path = kv_cache_path(key) * ".tokens"
-    if tokens !== nothing && !isempty(tokens)
-        tmp = tokens_path * ".tmp"
-        open(tmp, "w") do io
-            write(io, reinterpret(UInt8, Vector{Int32}(tokens)))
-        end
-        mv(tmp, tokens_path; force = true)
-    else
-        rm(tokens_path; force = true)
-    end
     meta = Dict{String,Any}(
         "name" => String(name),
         "n_ctx" => Int(n_ctx),
@@ -90,16 +77,6 @@ function kv_cache_slots(; name::AbstractString = "")
     return slots
 end
 
-"Token stream saved with a KV slot (empty when the slot predates token sidecars)."
-function load_kv_tokens(key::AbstractString)
-    isempty(key) && return Int32[]
-    path = kv_cache_path(key) * ".tokens"
-    isfile(path) || return Int32[]
-    data = read(path)
-    iseven(length(data)) || return Int32[]
-    return reinterpret(Int32, data)
-end
-
 function load_kv_cache!(ctx, key::AbstractString)
     isempty(key) && return false
     data = read_kv_cache_bytes(key)
@@ -118,8 +95,7 @@ function remove_kv_cache!(name::AbstractString)
     prefix = isempty(wanted) ? "" : slugify(wanted) * "-"
     removed = 0
     for file in readdir(dir)
-        (endswith(file, ".state") || endswith(file, ".state.json") ||
-         endswith(file, ".state.tokens")) || continue
+        (endswith(file, ".state") || endswith(file, ".state.json")) || continue
         (!isempty(prefix) && !startswith(file, prefix)) && continue
         try
             rm(joinpath(dir, file); force = true)
