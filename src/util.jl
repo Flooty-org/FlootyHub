@@ -1,13 +1,5 @@
 const HUB_VERSION = "0.1.0"
 
-"Expand a leading `~/` or literal \$HOME/ in a configured path."
-function expand_home(path::AbstractString)
-    s = String(path)
-    startswith(s, "~/") && return joinpath(homedir(), s[3:end])
-    startswith(s, "\$HOME/") && return joinpath(homedir(), s[7:end])
-    return s
-end
-
 hub_home() = get(ENV, "FLOOTYHUB_HOME", joinpath(homedir(), ".julia", "flootyhub"))
 
 function hub_paths()

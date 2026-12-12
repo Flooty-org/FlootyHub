@@ -149,14 +149,13 @@ end
 function model_path(entry::ModelEntry)
     # Prefer the content-addressed artifact bundle.
     artdir = model_bundle_dir(entry)
-    artifact_file = expand_home(entry.artifact_file)
     if artdir !== nothing
-        path = joinpath(artdir, artifact_file)
+        path = joinpath(artdir, entry.artifact_file)
         isfile(path) && return path
     end
     # Backward compat: legacy file-based storage.
     dir = model_storage_dir(entry.name)
-    path = joinpath(dir, artifact_file)
+    path = joinpath(dir, entry.artifact_file)
     isfile(path) && return path
     if artdir !== nothing
         fallback = joinpath(artdir, "model.gguf")
