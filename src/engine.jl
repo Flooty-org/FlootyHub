@@ -911,6 +911,8 @@ function generate_text(engine::Engine, prompt::AbstractString;
                                     seq_id = slot_seq, n_past = slot_past,
                                     token_sink = gen_tokens,
                                     finish_ref = finish_ref,
+                                    cancel_check = should_stop === nothing ? nothing :
+                                                       (() -> !should_stop()),
                                     add_special = false,
                                     parse_special = true)
             engine.decoded = true
@@ -920,7 +922,13 @@ function generate_text(engine::Engine, prompt::AbstractString;
         # Always persist the live prefix, even when the client disappeared and
         # an SSE write threw. On cancellation store only the prompt so a resume
         # of the same prompt reuses this KV.
-        if !isempty(prefix_ptoks)
+        if finish_ref[] == "cancelled"
+            # Prefill aborted mid-way: KV holds only a partial prompt, so any
+            # stored prefix claim would be wrong. Drop it and skip disk save.
+            lock(_PREFIX_LOCK) do
+                delete!(_PREFIX_TOKENS, (UInt(engine.ctx.ptr), seq_id))
+            end
+        elseif !isempty(prefix_ptoks)
             # Stored tokens must equal what physically sits in KV (prompt +
             # generated), otherwise a later resume hits a position mismatch.
             prefix_tokens = gen_tokens
