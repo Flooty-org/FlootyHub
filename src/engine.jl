@@ -451,6 +451,20 @@ falls back to plain ChatML for it, which omits the `Reasoning effort` system
 line and the ` thinking` assistant prefill; the model then leaks its
 chain-of-thought into the answer.
 """
+# Full chat message for the template engine, preserving thinking/tool calls.
+function _full_chat_message(e::ChatEntry, role::AbstractString, content::AbstractString)
+    calls = NamedTuple[]
+    for c in e.tool_calls
+        fn = json_get(c, :function, c)
+        push!(calls, (name = as_string(json_get(fn, :name, "")),
+                      arguments = json_get(fn, :arguments, Dict{String,Any}()),
+                      id = as_string(json_get(c, :id, ""))))
+    end
+    return FlootyLlamaCpp.ChatMessage(String(role), String(content), e.thinking,
+                                     Any[calls...],
+                                     e.tool_call_id === nothing ? "" : e.tool_call_id)
+end
+
 function _render_prompt(::Val{:qwen4exp}, engine::Engine,
                         entries::Vector{ChatEntry}, effort::AbstractString,
                         tools)
@@ -460,11 +474,7 @@ function _render_prompt(::Val{:qwen4exp}, engine::Engine,
     # The shim hard-codes its template kwargs (and this architecture's template
     # does not force-close thinking), so `off` must use the explicit renderer
     # below, which emits an empty think block and starts in content state.
-    # Tool history also bypasses the shim: its message struct carries no
-    # thinking/tool_call_id, so assistant tool calls and tool results would be
-    # lost in rendering and the model can stop empty after a tool result.
-    has_tool_history = any(e -> e.role == "tool" || !isempty(e.tool_calls), entries)
-    if FlootyLlamaCpp._shim_available() && effort != "off" && !has_tool_history
+    if FlootyLlamaCpp._shim_available() && effort != "off"
         # The shim renders the real Jinja template, but its message struct has no
         # tool field. Put the tool definitions in the system message so the model
         # can see them; the shim's parser still handles its native tool output.
@@ -480,7 +490,7 @@ function _render_prompt(::Val{:qwen4exp}, engine::Engine,
                 content = string(content, tool_text)
                 inserted = true
             end
-            push!(chat, FlootyLlamaCpp.ChatMessage(role, content))
+            push!(chat, _full_chat_message(e, role, content))
         end
         if !inserted && !isempty(tool_text)
             pushfirst!(chat, FlootyLlamaCpp.ChatMessage("system", lstrip(tool_text)))
@@ -546,7 +556,7 @@ function _render_prompt(::Val, engine::Engine, entries::Vector{ChatEntry},
             content = string(content, tool_text)
             inserted = true
         end
-        push!(chat, FlootyLlamaCpp.ChatMessage(e.role, content))
+        push!(chat, _full_chat_message(e, e.role, content))
     end
     if !inserted && !isempty(tool_text)
         pushfirst!(chat, FlootyLlamaCpp.ChatMessage("system", lstrip(tool_text)))
