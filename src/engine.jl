@@ -970,6 +970,10 @@ function generate_text(engine::Engine, prompt::AbstractString;
     finish = (cancelled[] || stop_hit[]) ? "stop" :
              (finish_ref[] == "length" ? "length" : "stop")
     elapsed = time_ns() - started
+    if eval_count[] == 0 && prompt_tokens > 0 && !cancelled[]
+        println(stderr, "[flootyhub] empty generation: prompt_tokens=", prompt_tokens,
+                " finish=", finish, " model=", engine.name); flush(stderr)
+    end
     text = String(take!(output))
     calls = parse_tool_calls ? _parse_tool_calls(String(take!(tool_text))) : Any[]
     return (
