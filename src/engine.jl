@@ -307,6 +307,23 @@ struct ChatEntry
     tool_call_id::Union{String,Nothing}
 end
 
+# The reference Qwen4 tokenizer encodes message content with
+# allow_special=false, so data text can never become control tokens. Our
+# rendered prompt is tokenized as one string (parse_special=true), so defuse
+# literal control-token spellings inside message content with a zero-width
+# space after '<' — they then tokenize as ordinary text, like references.
+const _SPECIAL_LITERALS = ("<|im_start|>", "<|im_end|>", "<|endoftext|>",
+                           "<think>", "</think>")
+function _escape_specials(text::AbstractString)
+    out = String(text)
+    zwsp = "\u200b"
+    for lit in _SPECIAL_LITERALS
+        occursin(lit, out) || continue
+        out = replace(out, lit => "<" * zwsp * lit[2:end])
+    end
+    return out
+end
+
 function _content_string(content)
     content === nothing && return ""
     content isa AbstractString && return String(content)
@@ -333,9 +350,9 @@ function _chat_entries(messages::AbstractVector)
     for m in messages
         role = as_string(json_get(m, :role, "user"))
         role == "developer" && (role = "system")
-        content = _content_string(json_get(m, :content, ""))
-        thinking = as_string(json_get(m, :thinking,
-                                     json_get(m, :reasoning_content, "")))
+        content = _escape_specials(_content_string(json_get(m, :content, "")))
+        thinking = _escape_specials(as_string(json_get(m, :thinking,
+                                     json_get(m, :reasoning_content, ""))))
         raw_calls = json_get(m, :tool_calls, nothing)
         calls = raw_calls isa AbstractVector ? Any[c for c in raw_calls] : Any[]
         tcid = json_get(m, :tool_call_id, nothing)
