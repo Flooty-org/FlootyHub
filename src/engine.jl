@@ -961,8 +961,11 @@ function generate_text(engine::Engine, prompt::AbstractString;
                                     seq_id = slot_seq, n_past = slot_past,
                                     token_sink = gen_tokens,
                                     finish_ref = finish_ref,
-                                    cancel_check = should_stop === nothing ? nothing :
-                                                       (() -> !should_stop()),
+                                    # Deadline-aware: the decode loop checks this
+                                    # per token, so a silent parser (no emits to
+                                    # trigger check_cancel) still hits the rolling
+                                    # deadline instead of wedging until n_predict.
+                                    cancel_check = () -> check_cancel(),
                                     add_special = false,
                                     parse_special = true)
             engine.decoded = true
