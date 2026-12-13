@@ -886,10 +886,27 @@ function handle_openai_chat(http, host::ModelHost, obj)
              choices = [(index = 0, delta = (tool_calls = calls,),
                          finish_reason = nothing)]))
     end
-    sse((id = id, object = "chat.completion.chunk", created = created, model = model,
-         choices = [(index = 0, delta = (;),
-                     finish_reason = !isempty(result.tool_calls) ? "tool_calls" :
-                                     (result.finish_reason == "length" ? "length" : "stop"))]))
+    include_usage = false
+    sopts = json_get(obj, :stream_options, nothing)
+    if sopts isa AbstractDict
+        include_usage = as_bool(json_get(sopts, :include_usage, false))
+    end
+    terminal = Dict{String,Any}(
+        "id" => id, "object" => "chat.completion.chunk", "created" => created,
+        "model" => model,
+        "choices" => [Dict{String,Any}(
+            "index" => 0, "delta" => Dict{String,Any}(),
+            "finish_reason" => !isempty(result.tool_calls) ? "tool_calls" :
+                               (result.finish_reason == "length" ? "length" : "stop"))],
+    )
+    if include_usage
+        terminal["usage"] = Dict{String,Any}(
+            "prompt_tokens" => result.prompt_tokens,
+            "completion_tokens" => result.eval_count,
+            "total_tokens" => result.prompt_tokens + result.eval_count,
+        )
+    end
+    sse(terminal)
     stream_write(http, "data: [DONE]\n\n")
     finish_stream(http)
     return nothing
