@@ -23,6 +23,7 @@ mutable struct Engine
     cache_active::Bool
     reasoning_effort::String
     last_used::Float64
+    decoded::Bool
 end
 
 function _tensor_override_pairs(raw::AbstractString)
@@ -138,7 +139,7 @@ function Engine(entry::ModelEntry; n_ctx::Int = 0, n_gpu_layers::Int = 99,
     effort in ("xhigh", "high", "low", "off") || (effort = "high")
     return Engine(entry.name, model, ctx, ReentrantLock(),
                   Int(ctx.n_ctx), time(), model_system(entry),
-                  cache_key, cache_active, effort, time())
+                  cache_key, cache_active, effort, time(), false)
 end
 
 function close_engine!(engine::Engine)
@@ -613,6 +614,13 @@ function _prefix_slot_prepare!(engine::Engine, ptoks::Vector{Int32}; seq_id::Int
         stored = get(_PREFIX_TOKENS, key, Int32[])
         L = length(stored)
         if L > 0 && length(ptoks) >= L && @views stored[1:L] == ptoks[1:L]
+            # Exact-length match after a fresh restore has no logits for the
+            # sampler; treat it as a miss (clear + full prefill) instead.
+            if length(ptoks) == L && seq_id == 0 && !engine.decoded
+                _PREFIX_STATS["misses"] += 1
+                FlootyLlamaCpp.memory_clear!(engine.ctx)
+                return (seq_id, 0)
+            end
             _PREFIX_STATS["hits"] += 1
             _PREFIX_STATS["reused_tokens"] += L
             return (seq_id, L)
@@ -887,6 +895,7 @@ function generate_text(engine::Engine, prompt::AbstractString;
                                     finish_ref = finish_ref,
                                     add_special = false,
                                     parse_special = true)
+            engine.decoded = true
         end
     finally
         FlootyLlamaCpp.safe_free_sampler(sampler)
@@ -894,12 +903,15 @@ function generate_text(engine::Engine, prompt::AbstractString;
         # an SSE write threw. On cancellation store only the prompt so a resume
         # of the same prompt reuses this KV.
         if !isempty(prefix_ptoks)
-            prefix_tokens = cancelled[] ? Int32[] : gen_tokens
+            # Stored tokens must equal what physically sits in KV (prompt +
+            # generated), otherwise a later resume hits a position mismatch.
+            prefix_tokens = gen_tokens
             _prefix_slot_finish!(engine, slot_seq, prefix_ptoks, prefix_tokens; seq_id = seq_id)
             if cancelled[] && !isempty(engine.cache_key)
                 try
                     engine.cache_active = save_kv_cache!(engine.ctx, engine.cache_key;
-                        name = engine.name, n_ctx = engine.n_ctx, tokens = prefix_ptoks)
+                        name = engine.name, n_ctx = engine.n_ctx,
+                        tokens = vcat(prefix_ptoks, gen_tokens))
                 catch err
                     @debug "could not save KV cache on cancellation" model = engine.name exception = err
                 end
