@@ -886,11 +886,9 @@ function handle_openai_chat(http, host::ModelHost, obj)
              choices = [(index = 0, delta = (tool_calls = calls,),
                          finish_reason = nothing)]))
     end
-    include_usage = false
-    sopts = json_get(obj, :stream_options, nothing)
-    if sopts isa AbstractDict
-        include_usage = as_bool(json_get(sopts, :include_usage, false))
-    end
+    # Always emit usage on the terminal chunk: downstream bridges may drop
+    # stream_options, and clients ignore an unrequested usage field.
+    include_usage = true
     terminal = Dict{String,Any}(
         "id" => id, "object" => "chat.completion.chunk", "created" => created,
         "model" => model,
