@@ -1,3 +1,31 @@
+
+"True when the HTTP peer has closed the socket (FIN/RST), via poll()."
+function _socket_gone(http)
+    try
+        raw = HTTP.Connections.getrawstream(http.stream)
+        sock = HTTP.IOExtras.tcpsocket(raw)
+        sock === nothing && return false
+        pfd = Vector{UInt8}(undef, 8)
+        GC.@preserve pfd unsafe_store!(Ptr{RawFD}(pointer(pfd)), Base.fd(sock), 1)
+        unsafe_store!(Ptr{Int16}(pointer(pfd) + 4), Int16(0x1), 1)
+        unsafe_store!(Ptr{Int16}(pointer(pfd) + 6), Int16(0), 1)
+        n = GC.@preserve pfd ccall(:poll, Cint, (Ptr{Cvoid}, Culong, Cint), pfd, 1, 0)
+        n <= 0 && return false
+        revents = unsafe_load(Ptr{Int16}(pointer(pfd) + 6))
+        (revents & 0x18) != 0 && return true   # POLLHUP | POLLERR
+        if (revents & 0x01) != 0
+            buf = Vector{UInt8}(undef, 1)
+            m = ccall(:recv, Cint, (Cint, Ptr{Cvoid}, Csize_t, Cint),
+                      Base.fd(sock), buf, 1, 0x02 | 0x40)
+            m == 0 && return true
+            m < 0 && return !(Base.Libc.errno() in (11, 4))
+        end
+        return false
+    catch
+        return false
+    end
+end
+
 const HUB_VERSION = "0.1.0"
 
 "Expand a leading `~/` or literal \$HOME/ in a configured path."

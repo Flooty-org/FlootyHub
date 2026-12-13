@@ -571,7 +571,7 @@ function handle_ollama_chat(http, host::ModelHost, obj)
         result = try
             run_chat(host, model, collect(messages); opts = opts, tools = tools,
                  client_id = _request_client_id(http, obj),
-                     should_stop = () -> !isopen(http))
+                     should_stop = () -> !isopen(http) || _socket_gone(http))
         catch err
             return send_error(http, error_status(err), sprint(showerror, err))
         end
@@ -595,7 +595,7 @@ function handle_ollama_chat(http, host::ModelHost, obj)
     result = try
         run_chat(host, model, collect(messages); opts = opts, tools = tools,
                  client_id = _request_client_id(http, obj),
-                 should_stop = () -> !isopen(http),
+                 should_stop = () -> !isopen(http) || _socket_gone(http),
                  on_token = piece -> begin
             stream_write(http, JSON.json((
                 model = model,
@@ -656,7 +656,7 @@ function handle_ollama_generate(http, host::ModelHost, obj)
         result = try
             engine = host_engine!(host, model)
             result = generate_text(engine, prompt; generation_kwargs(opts)...,
-                                   should_stop = () -> !isopen(http))
+                                   should_stop = () -> !isopen(http) || _socket_gone(http))
             touch!(host)
             result
         catch err
@@ -679,7 +679,7 @@ function handle_ollama_generate(http, host::ModelHost, obj)
     result = try
         engine = host_engine!(host, model)
         generate_text(engine, prompt; generation_kwargs(opts)...,
-                      should_stop = () -> !isopen(http), on_token = piece -> begin
+                      should_stop = () -> !isopen(http) || _socket_gone(http), on_token = piece -> begin
                 stream_write(http, JSON.json((
                     model = model,
                     created_at = created,
@@ -750,7 +750,7 @@ function handle_systemone(http, host::ModelHost, obj)
     result = try
         run_chat(host, model, messages; opts = opts,
                  client_id = _request_client_id(http, obj),
-                 should_stop = () -> !isopen(http))
+                 should_stop = () -> !isopen(http) || _socket_gone(http))
     catch err
         return send_error(http, error_status(err), sprint(showerror, err))
     end
@@ -809,7 +809,7 @@ function handle_openai_chat(http, host::ModelHost, obj)
         result = try
             run_chat(host, model, collect(messages); opts = opts, tools = tools,
                  client_id = _request_client_id(http, obj),
-                     should_stop = () -> !isopen(http))
+                     should_stop = () -> !isopen(http) || _socket_gone(http))
         catch err
             return send_error(http, error_status(err), sprint(showerror, err); openai = true)
         end
@@ -864,7 +864,7 @@ function handle_openai_chat(http, host::ModelHost, obj)
     result = try
         run_chat(host, model, collect(messages); opts = opts, tools = tools,
                  client_id = _request_client_id(http, obj),
-                 should_stop = () -> !isopen(http),
+                 should_stop = () -> !isopen(http) || _socket_gone(http),
                  on_token = piece -> begin
             sse((id = id, object = "chat.completion.chunk", created = created, model = model,
                  choices = [(index = 0, delta = (content = piece,), finish_reason = nothing)]))
@@ -915,7 +915,7 @@ function handle_openai_completions(http, host::ModelHost, obj)
         result = try
             engine = host_engine!(host, model)
             result = generate_text(engine, prompt; generation_kwargs(opts)...,
-                                   should_stop = () -> !isopen(http))
+                                   should_stop = () -> !isopen(http) || _socket_gone(http))
             touch!(host)
             result
         catch err
@@ -935,7 +935,7 @@ function handle_openai_completions(http, host::ModelHost, obj)
     result = try
         engine = host_engine!(host, model)
         result = generate_text(engine, prompt; generation_kwargs(opts)...,
-                                should_stop = () -> !isopen(http), on_token = piece -> begin
+                                should_stop = () -> !isopen(http) || _socket_gone(http), on_token = piece -> begin
                 stream_write(http, "data: " * JSON.json((
                     id = id, object = "text_completion", created = created, model = model,
                     choices = [(index = 0, text = piece, finish_reason = nothing)],
