@@ -808,6 +808,9 @@ function generate_text(engine::Engine, prompt::AbstractString;
 
     emit_thinking(text) = begin
         isempty(text) && return true
+        if occursin("<" * "function=", text)
+            println(stderr, "[flootyhub] tool markup leaked into thinking: ", repr(first(text, 120))); flush(stderr)
+        end
         touch_deadline!()
         check_cancel() || return false
         eval_count[] += 1
@@ -821,20 +824,36 @@ function generate_text(engine::Engine, prompt::AbstractString;
     tool_state = :normal
     tool_buf = ""
 
+    # Bare function markup emitted as ordinary text (no <tool_call> special
+    # token) must still become a tool call, otherwise it leaks into content
+    # and the turn stops with nothing executed.
+    FUNC_OPEN = "<" * "function="
+    FUNC_CLOSE = "</" * "function>"
+
     function route_tools(text)
         touch_deadline!()
         check_cancel() || return false
         tool_buf *= text
+        keep = max(length(TOOL_CALL_OPEN), length(TOOL_CALL_CLOSE),
+                   length(FUNC_OPEN), length(FUNC_CLOSE)) - 1
         while !isempty(tool_buf)
             if tool_state === :normal
-                idx = findfirst(TOOL_CALL_OPEN, tool_buf)
-                if idx !== nothing
-                    before = tool_buf[1:prevind(tool_buf, first(idx))]
+                i_open = findfirst(TOOL_CALL_OPEN, tool_buf)
+                i_func = findfirst(FUNC_OPEN, tool_buf)
+                if i_func !== nothing &&
+                   (i_open === nothing || first(i_func) < first(i_open))
+                    before = tool_buf[1:prevind(tool_buf, first(i_func))]
                     emit_visible(before) || return false
-                    tool_buf = tool_buf[nextind(tool_buf, last(idx)):end]
+                    print(tool_text, TOOL_CALL_OPEN, FUNC_OPEN)
+                    tool_buf = tool_buf[nextind(tool_buf, last(i_func)):end]
+                    tool_state = :func
+                elseif i_open !== nothing
+                    before = tool_buf[1:prevind(tool_buf, first(i_open))]
+                    emit_visible(before) || return false
+                    print(tool_text, TOOL_CALL_OPEN)
+                    tool_buf = tool_buf[nextind(tool_buf, last(i_open)):end]
                     tool_state = :inside
                 else
-                    keep = length(TOOL_CALL_OPEN) - 1
                     n = length(tool_buf)
                     if n > keep
                         cut = prevind(tool_buf, n - keep + 1)
@@ -843,14 +862,28 @@ function generate_text(engine::Engine, prompt::AbstractString;
                     end
                     return true
                 end
-            else
-                idx = findfirst(TOOL_CALL_CLOSE, tool_buf)
+            elseif tool_state === :func
+                idx = findfirst(FUNC_CLOSE, tool_buf)
                 if idx !== nothing
-                    print(tool_text, tool_buf[1:prevind(tool_buf, first(idx))])
+                    print(tool_text, tool_buf[1:last(idx)], TOOL_CALL_CLOSE)
                     tool_buf = tool_buf[nextind(tool_buf, last(idx)):end]
                     tool_state = :normal
                 else
-                    keep = length(TOOL_CALL_CLOSE) - 1
+                    n = length(tool_buf)
+                    if n > keep
+                        cut = prevind(tool_buf, n - keep + 1)
+                        print(tool_text, tool_buf[1:prevind(tool_buf, cut)])
+                        tool_buf = tool_buf[cut:end]
+                    end
+                    return true
+                end
+            else
+                idx = findfirst(TOOL_CALL_CLOSE, tool_buf)
+                if idx !== nothing
+                    print(tool_text, tool_buf[1:prevind(tool_buf, first(idx))], TOOL_CALL_CLOSE)
+                    tool_buf = tool_buf[nextind(tool_buf, last(idx)):end]
+                    tool_state = :normal
+                else
                     n = length(tool_buf)
                     if n > keep
                         cut = prevind(tool_buf, n - keep + 1)
@@ -977,7 +1010,9 @@ function generate_text(engine::Engine, prompt::AbstractString;
     end
     if parse_tool_calls && !isempty(tool_buf)
         if tool_state === :inside
-            print(tool_text, tool_buf)
+            print(tool_text, tool_buf, TOOL_CALL_CLOSE)
+        elseif tool_state === :func
+            print(tool_text, tool_buf, FUNC_CLOSE, TOOL_CALL_CLOSE)
         else
             emit_visible(tool_buf)
         end
