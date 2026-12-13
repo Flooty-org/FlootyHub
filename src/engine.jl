@@ -496,10 +496,17 @@ function _render_prompt(::Val{:qwen4exp}, engine::Engine,
         if !inserted && !isempty(tool_text)
             pushfirst!(chat, FlootyLlamaCpp.ChatMessage("system", lstrip(tool_text)))
         end
-        rendered = FlootyLlamaCpp.apply_chat_template(engine.model, chat;
-                                                      add_generation_prompt = true,
-                                                      enable_thinking = effort != "off")
-        return rendered
+        # Use the shim directly: on failure (e.g. bad_alloc under memory
+        # pressure) fall through to the explicit renderer below instead of
+        # silently degrading to llama.cpp's plain-ChatML builtin template.
+        rendered = try
+            FlootyLlamaCpp._shim_render(Ptr{Cvoid}(engine.model.ptr), chat;
+                                        add_generation_prompt = true,
+                                        enable_thinking = effort != "off")
+        catch
+            nothing
+        end
+        rendered === nothing || return rendered
     end
     io = IOBuffer()
     print(io, "\u003c|im_start|\u003esystem\nReasoning effort is set to ",
