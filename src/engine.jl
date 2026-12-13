@@ -506,6 +506,17 @@ function _render_prompt(::Val{:qwen4exp}, engine::Engine,
         catch
             nothing
         end
+        if rendered === nothing
+            # Transient allocation failure under memory pressure: retry once
+            # before degrading to the explicit renderer.
+            rendered = try
+                FlootyLlamaCpp._shim_render(Ptr{Cvoid}(engine.model.ptr), chat;
+                                            add_generation_prompt = true,
+                                            enable_thinking = effort != "off")
+            catch
+                nothing
+            end
+        end
         rendered === nothing || return rendered
     end
     io = IOBuffer()

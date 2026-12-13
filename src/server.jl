@@ -476,6 +476,9 @@ function run_chat(host::ModelHost, model::AbstractString, messages;
         engine = host_engine!(host, model)
         prompt = chat_prompt(engine, messages; reasoning_effort = opts.reasoning_effort,
                              tools = tools)
+        if get(ENV, "FLOOTY_DUMP_PROMPT", "0") == "1"
+            println(stderr, "[dbg] PROMPT_TAIL ", repr(last(prompt, 1200))); flush(stderr)
+        end
         thinking_prefill = endswith(prompt, FlootyLlamaCpp.REASONING_OPEN)
         # Feed the SAME messages to the parser session so prompt rendering and
         # output parsing (both via llama.cpp) agree on the reasoning state.
